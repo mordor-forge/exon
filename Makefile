@@ -5,10 +5,10 @@ BIN_DIR         ?= bin
 IMAGE           ?= ghcr.io/mordor-forge/exon
 TAG             ?= dev
 PLATFORMS       ?= linux/amd64,linux/arm64
-CONTROLLER_GEN  ?= $(GO) run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.20.0
+CONTROLLER_GEN  ?= $(GO) run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
 LDFLAGS         := -s -w
 
-.PHONY: all build test race vet lint fuzz bench replay simbench generate manifests cross docker-buildx verify clean
+.PHONY: all build test race envtest vet lint fuzz bench replay simbench generate manifests cross docker-buildx verify clean
 
 all: verify
 
@@ -20,6 +20,13 @@ test:
 
 race:
 	$(GO) test -race ./...
+
+# Real kube-apiserver + etcd end-to-end test (downloads envtest binaries).
+# KUBECONFIG is isolated so no ambient cluster is ever contacted.
+ENVTEST_K8S_VERSION ?= 1.37.0
+envtest:
+	KUBECONFIG=/dev/null KUBEBUILDER_ASSETS="$$($(GO) run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.23 use -p path $(ENVTEST_K8S_VERSION))" \
+		$(GO) test -race -count=1 -run TestEnvtest ./internal/controller/...
 
 vet:
 	$(GO) vet ./...
@@ -43,7 +50,7 @@ generate:
 	$(CONTROLLER_GEN) object paths=./api/...
 
 manifests:
-	$(CONTROLLER_GEN) crd paths=./api/... output:crd:artifacts:config=config/crd/bases
+	$(CONTROLLER_GEN) crd:allowDangerousTypes=true paths=./api/... output:crd:artifacts:config=config/crd/bases
 
 cross:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build ./...

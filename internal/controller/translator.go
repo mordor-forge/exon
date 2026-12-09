@@ -1,0 +1,1165 @@
+// Package controller reconciles Gateway API and exon CRD objects into an
+// immutable router snapshot plus the desired .status of every object.
+package controller
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
+
+	"github.com/mordor-forge/exon/api/v1alpha1"
+	"github.com/mordor-forge/exon/internal/router"
+)
+
+// DefaultControllerName is the GatewayClass controllerName exon serves.
+const DefaultControllerName = "exon.mordor-forge.io/gateway-controller"
+
+// Condition types and reasons not covered by typed Gateway API constants.
+const (
+	condAccepted     = "Accepted"
+	condProgrammed   = "Programmed"
+	condResolvedRefs = "ResolvedRefs"
+
+	reasonAccepted          = "Accepted"
+	reasonProgrammed        = "Programmed"
+	reasonResolvedRefs      = "ResolvedRefs"
+	reasonInvalid           = "Invalid"
+	reasonConflicted        = "Conflicted"
+	reasonTargetNotFound    = "TargetNotFound"
+	reasonNoAttachedRoutes  = "NoAttachedRoutes"
+	reasonRefNotPermitted   = "RefNotPermitted"
+	reasonBackendNotFound   = "BackendNotFound"
+	reasonInvalidKind       = "InvalidKind"
+	reasonUnsupportedValue  = "UnsupportedValue"
+	reasonNoMatchingParent  = "NoMatchingParent"
+	reasonNotAllowed        = "NotAllowedByListeners"
+	reasonNoMatchingHost    = "NoMatchingListenerHostname"
+	reasonUnsupportedProto  = "UnsupportedProtocol"
+	reasonInvalidCertRef    = "InvalidCertificateRef"
+	reasonInvalidRouteKinds = "InvalidRouteKinds"
+	reasonInvalidSecretRef  = "InvalidSecretRef"
+	reasonNoListeners       = "NoValidListeners"
+
+	serviceNameLabel = "kubernetes.io/service-name"
+	maxMessageLen    = 1024
+)
+
+// Inputs is a consistent view of every object the translator consumes.
+type Inputs struct {
+	GatewayClasses   []gatewayv1.GatewayClass
+	Gateways         []gatewayv1.Gateway
+	HTTPRoutes       []gatewayv1.HTTPRoute
+	Services         []corev1.Service
+	EndpointSlices   []discoveryv1.EndpointSlice
+	ReferenceGrants  []gatewayv1beta1.ReferenceGrant
+	Namespaces       []corev1.Namespace
+	Policies         []v1alpha1.ExonPolicy
+	ExternalBackends []v1alpha1.ExternalBackend
+	// Secrets reads referenced Secrets (uncached in production so unrelated
+	// cluster Secrets are never held in memory).
+	Secrets client.Reader
+}
+
+// GatewayStatus is the desired status of one Gateway.
+type GatewayStatus struct {
+	Conditions []metav1.Condition
+	Listeners  []gatewayv1.ListenerStatus
+	Addresses  []gatewayv1.GatewayStatusAddress
+}
+
+// Result is the translation output.
+type Result struct {
+	IR               *router.SnapshotIR
+	GatewayClasses   map[string][]metav1.Condition
+	Gateways         map[types.NamespacedName]*GatewayStatus
+	Routes           map[types.NamespacedName][]gatewayv1.RouteParentStatus
+	Policies         map[types.NamespacedName][]metav1.Condition
+	ExternalBackends map[types.NamespacedName][]metav1.Condition
+	// PolicyRules maps "<ns>/<name>" of each accepted policy to the rule
+	// keys it governs.
+	PolicyRules map[string][]string
+	// ReferencedSecrets are the Secrets whose changes must trigger a rebuild.
+	ReferencedSecrets map[types.NamespacedName]struct{}
+}
+
+// Translator converts cluster state into a router snapshot. It keeps
+// last-known-good backend pools and listener certificates so a Secret that
+// disappears or becomes unreadable never breaks traffic that was healthy.
+type Translator struct {
+	ControllerName   string
+	GatewayClassName string   // optional: only this class name ("" = any)
+	Addresses        []string // reported in Gateway.status.addresses
+
+	lkgPools map[string]*router.BackendPool
+	lkgCerts map[string]router.TLSCert
+}
+
+// NewTranslator returns a Translator for controllerName.
+func NewTranslator(controllerName, className string, addresses []string) *Translator {
+	if controllerName == "" {
+		controllerName = DefaultControllerName
+	}
+	return &Translator{ControllerName: controllerName, GatewayClassName: className, Addresses: addresses,
+		lkgPools: map[string]*router.BackendPool{}, lkgCerts: map[string]router.TLSCert{}}
+}
+
+func nn(ns, name string) types.NamespacedName { return types.NamespacedName{Namespace: ns, Name: name} }
+
+func newCond(t string, ok bool, reason, msg string, gen int64) metav1.Condition {
+	s := metav1.ConditionFalse
+	if ok {
+		s = metav1.ConditionTrue
+	}
+	if len(msg) > maxMessageLen {
+		msg = msg[:maxMessageLen]
+	}
+	return metav1.Condition{Type: t, Status: s, Reason: reason, Message: msg, ObservedGeneration: gen}
+}
+
+// --- listeners -------------------------------------------------------------
+
+type listenerState struct {
+	gw        *gatewayv1.Gateway
+	l         *gatewayv1.Listener
+	proto     router.Protocol
+	valid     bool // accepts routes
+	attached  int32
+	conds     []metav1.Condition
+	nsAllowed func(ns string) bool
+}
+
+type translation struct {
+	t   *Translator
+	ctx context.Context
+	in  *Inputs
+	res *Result
+
+	namespaces  map[string]*corev1.Namespace
+	services    map[types.NamespacedName]*corev1.Service
+	slices      map[types.NamespacedName][]*discoveryv1.EndpointSlice
+	extbs       map[types.NamespacedName]*v1alpha1.ExternalBackend
+	extbPools   map[types.NamespacedName]string // pool ID, "" when unusable
+	routesByNN  map[types.NamespacedName]*gatewayv1.HTTPRoute
+	listeners   map[types.NamespacedName][]*listenerState
+	ourGateways []*gatewayv1.Gateway
+	secretErrs  map[types.NamespacedName]error
+}
+
+// Translate builds the snapshot and every desired status from in.
+func (t *Translator) Translate(ctx context.Context, in *Inputs) *Result {
+	if t.lkgPools == nil {
+		t.lkgPools = map[string]*router.BackendPool{}
+	}
+	if t.lkgCerts == nil {
+		t.lkgCerts = map[string]router.TLSCert{}
+	}
+	tr := &translation{
+		t: t, ctx: ctx, in: in,
+		res: &Result{
+			IR:                &router.SnapshotIR{Backends: map[string]*router.BackendPool{}},
+			GatewayClasses:    map[string][]metav1.Condition{},
+			Gateways:          map[types.NamespacedName]*GatewayStatus{},
+			Routes:            map[types.NamespacedName][]gatewayv1.RouteParentStatus{},
+			Policies:          map[types.NamespacedName][]metav1.Condition{},
+			ExternalBackends:  map[types.NamespacedName][]metav1.Condition{},
+			PolicyRules:       map[string][]string{},
+			ReferencedSecrets: map[types.NamespacedName]struct{}{},
+		},
+		namespaces: map[string]*corev1.Namespace{},
+		services:   map[types.NamespacedName]*corev1.Service{},
+		slices:     map[types.NamespacedName][]*discoveryv1.EndpointSlice{},
+		extbs:      map[types.NamespacedName]*v1alpha1.ExternalBackend{},
+		extbPools:  map[types.NamespacedName]string{},
+		routesByNN: map[types.NamespacedName]*gatewayv1.HTTPRoute{},
+		listeners:  map[types.NamespacedName][]*listenerState{},
+		secretErrs: map[types.NamespacedName]error{},
+	}
+	for i := range in.Namespaces {
+		tr.namespaces[in.Namespaces[i].Name] = &in.Namespaces[i]
+	}
+	for i := range in.Services {
+		s := &in.Services[i]
+		tr.services[nn(s.Namespace, s.Name)] = s
+	}
+	for i := range in.EndpointSlices {
+		es := &in.EndpointSlices[i]
+		if svc := es.Labels[serviceNameLabel]; svc != "" {
+			k := nn(es.Namespace, svc)
+			tr.slices[k] = append(tr.slices[k], es)
+		}
+	}
+	for i := range in.HTTPRoutes {
+		r := &in.HTTPRoutes[i]
+		tr.routesByNN[nn(r.Namespace, r.Name)] = r
+	}
+
+	classes := tr.gatewayClasses()
+	tr.gateways(classes)
+	tr.externalBackends()
+	policies, owners, conflicted := tr.policies()
+	tr.routes(policies, owners)
+	tr.policyStatus(policies, conflicted)
+	tr.gatewayStatus()
+	return tr.res
+}
+
+func (tr *translation) gatewayClasses() map[string]bool {
+	ours := map[string]bool{}
+	for i := range tr.in.GatewayClasses {
+		gc := &tr.in.GatewayClasses[i]
+		if string(gc.Spec.ControllerName) != tr.t.ControllerName {
+			continue
+		}
+		if tr.t.GatewayClassName != "" && gc.Name != tr.t.GatewayClassName {
+			continue
+		}
+		ours[gc.Name] = true
+		tr.res.GatewayClasses[gc.Name] = []metav1.Condition{
+			newCond(condAccepted, true, reasonAccepted, "Handled by exon", gc.Generation),
+		}
+	}
+	return ours
+}
+
+func (tr *translation) secret(ns, name string) (*corev1.Secret, error) {
+	k := nn(ns, name)
+	tr.res.ReferencedSecrets[k] = struct{}{}
+	if tr.in.Secrets == nil {
+		return nil, fmt.Errorf("secret %s/%s: no secret reader configured", ns, name)
+	}
+	var s corev1.Secret
+	if err := tr.in.Secrets.Get(tr.ctx, k, &s); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("secret %s/%s not found", ns, name)
+		}
+		return nil, fmt.Errorf("secret %s/%s unreadable: %s", ns, name, apierrors.ReasonForError(err))
+	}
+	return &s, nil
+}
+
+func (tr *translation) secretValue(ns, name, key string) ([]byte, error) {
+	if name == "" || key == "" {
+		return nil, fmt.Errorf("secret reference requires name and key")
+	}
+	s, err := tr.secret(ns, name)
+	if err != nil {
+		return nil, err
+	}
+	v, ok := s.Data[key]
+	if !ok {
+		return nil, fmt.Errorf("secret %s/%s has no key %q", ns, name, key)
+	}
+	return v, nil
+}
+
+// granted reports whether a ReferenceGrant in toNS allows fromKind objects
+// in fromNS to reference toGroup/toKind/toName.
+func (tr *translation) granted(fromGroup, fromKind, fromNS, toGroup, toKind, toNS, toName string) bool {
+	if fromNS == toNS {
+		return true
+	}
+	for i := range tr.in.ReferenceGrants {
+		g := &tr.in.ReferenceGrants[i]
+		if g.Namespace != toNS {
+			continue
+		}
+		fromOK := false
+		for _, f := range g.Spec.From {
+			if string(f.Group) == fromGroup && string(f.Kind) == fromKind && string(f.Namespace) == fromNS {
+				fromOK = true
+				break
+			}
+		}
+		if !fromOK {
+			continue
+		}
+		for _, to := range g.Spec.To {
+			if string(to.Group) == toGroup && string(to.Kind) == toKind && (to.Name == nil || string(*to.Name) == toName) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (tr *translation) gateways(classes map[string]bool) {
+	gws := make([]*gatewayv1.Gateway, 0, len(tr.in.Gateways))
+	for i := range tr.in.Gateways {
+		if classes[string(tr.in.Gateways[i].Spec.GatewayClassName)] {
+			gws = append(gws, &tr.in.Gateways[i])
+		}
+	}
+	sort.Slice(gws, func(a, b int) bool { return olderThan(&gws[a].ObjectMeta, &gws[b].ObjectMeta) })
+	tr.ourGateways = gws
+	certHosts := map[string]bool{}
+	for _, gw := range gws {
+		key := nn(gw.Namespace, gw.Name)
+		var states []*listenerState
+		for li := range gw.Spec.Listeners {
+			l := &gw.Spec.Listeners[li]
+			ls := &listenerState{gw: gw, l: l, nsAllowed: tr.nsSelector(gw, l)}
+			gen := gw.Generation
+			kindsOK := true
+			if l.AllowedRoutes != nil && len(l.AllowedRoutes.Kinds) > 0 {
+				kindsOK = false
+				for _, k := range l.AllowedRoutes.Kinds {
+					if string(k.Kind) == router.KindHTTPRoute && (k.Group == nil || string(*k.Group) == router.GatewayGroup) {
+						kindsOK = true
+					}
+				}
+			}
+			switch l.Protocol {
+			case gatewayv1.HTTPProtocolType:
+				ls.proto = router.ProtoHTTP
+				ls.valid = kindsOK
+				ls.conds = []metav1.Condition{
+					newCond(condAccepted, true, reasonAccepted, "", gen),
+					newCond(condResolvedRefs, kindsOK, pick(kindsOK, reasonResolvedRefs, reasonInvalidRouteKinds), "", gen),
+					newCond(condProgrammed, kindsOK, pick(kindsOK, reasonProgrammed, reasonInvalid), "", gen),
+				}
+			case gatewayv1.HTTPSProtocolType:
+				ls.proto = router.ProtoHTTPS
+				ok, programmed, msg := tr.listenerCert(gw, l, certHosts)
+				ok = ok && kindsOK
+				programmed = programmed && kindsOK
+				if !kindsOK {
+					msg = "allowedRoutes.kinds must include HTTPRoute"
+				}
+				ls.valid = programmed
+				reason := reasonResolvedRefs
+				if !ok {
+					reason = pick(kindsOK, reasonInvalidCertRef, reasonInvalidRouteKinds)
+				}
+				ls.conds = []metav1.Condition{
+					newCond(condAccepted, true, reasonAccepted, "", gen),
+					newCond(condResolvedRefs, ok, reason, msg, gen),
+					newCond(condProgrammed, programmed, pick(programmed, reasonProgrammed, reasonInvalid), msg, gen),
+				}
+			default:
+				ls.conds = []metav1.Condition{
+					newCond(condAccepted, false, reasonUnsupportedProto, "exon supports HTTP and HTTPS listeners", gen),
+					newCond(condProgrammed, false, reasonInvalid, "", gen),
+				}
+			}
+			states = append(states, ls)
+		}
+		tr.listeners[key] = states
+	}
+}
+
+func pick(ok bool, yes, no string) string {
+	if ok {
+		return yes
+	}
+	return no
+}
+
+// listenerCert resolves an HTTPS listener's certificate. It returns whether
+// all refs resolved, whether the listener is programmed (possibly with a
+// last-known-good certificate) and a diagnostic message.
+func (tr *translation) listenerCert(gw *gatewayv1.Gateway, l *gatewayv1.Listener, seen map[string]bool) (ok, programmed bool, msg string) {
+	host := ""
+	if l.Hostname != nil {
+		host = strings.ToLower(string(*l.Hostname))
+	}
+	lkgKey := gw.Namespace + "/" + gw.Name + "/" + string(l.Name)
+	fail := func(m string) (bool, bool, string) {
+		if c, has := tr.t.lkgCerts[lkgKey]; has {
+			if !seen[host] {
+				seen[host] = true
+				tr.res.IR.TLSCerts = append(tr.res.IR.TLSCerts, c)
+			}
+			return false, true, m + " (serving last-known-good certificate)"
+		}
+		return false, false, m
+	}
+	if l.TLS == nil || len(l.TLS.CertificateRefs) == 0 {
+		return fail("HTTPS listener requires tls.certificateRefs")
+	}
+	if l.TLS.Mode != nil && *l.TLS.Mode != gatewayv1.TLSModeTerminate {
+		return false, false, "only tls.mode Terminate is supported"
+	}
+	ref := l.TLS.CertificateRefs[0]
+	if (ref.Group != nil && *ref.Group != "") || (ref.Kind != nil && *ref.Kind != "Secret") {
+		return fail("certificateRefs must reference core Secrets")
+	}
+	ns := gw.Namespace
+	if ref.Namespace != nil && *ref.Namespace != "" {
+		ns = string(*ref.Namespace)
+	}
+	if !tr.granted(router.GatewayGroup, "Gateway", gw.Namespace, "", "Secret", ns, string(ref.Name)) {
+		return fail(fmt.Sprintf("reference to secret %s/%s not permitted by any ReferenceGrant", ns, ref.Name))
+	}
+	s, err := tr.secret(ns, string(ref.Name))
+	if err != nil {
+		return fail(err.Error())
+	}
+	certPEM, keyPEM := s.Data[corev1.TLSCertKey], s.Data[corev1.TLSPrivateKeyKey]
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		return fail(fmt.Sprintf("secret %s/%s does not hold a valid TLS key pair", ns, ref.Name))
+	}
+	c := router.TLSCert{Hostname: host, CertPEM: certPEM, KeyPEM: keyPEM}
+	tr.t.lkgCerts[lkgKey] = c
+	if !seen[host] {
+		seen[host] = true
+		tr.res.IR.TLSCerts = append(tr.res.IR.TLSCerts, c)
+	}
+	return true, true, ""
+}
+
+func (tr *translation) nsSelector(gw *gatewayv1.Gateway, l *gatewayv1.Listener) func(string) bool {
+	from := gatewayv1.NamespacesFromSame
+	var sel *metav1.LabelSelector
+	if l.AllowedRoutes != nil && l.AllowedRoutes.Namespaces != nil {
+		if l.AllowedRoutes.Namespaces.From != nil {
+			from = *l.AllowedRoutes.Namespaces.From
+		}
+		sel = l.AllowedRoutes.Namespaces.Selector
+	}
+	switch from {
+	case gatewayv1.NamespacesFromAll:
+		return func(string) bool { return true }
+	case gatewayv1.NamespacesFromSelector:
+		s, err := metav1.LabelSelectorAsSelector(sel)
+		if err != nil || sel == nil {
+			return func(string) bool { return false }
+		}
+		return func(ns string) bool {
+			n, ok := tr.namespaces[ns]
+			return ok && s.Matches(labels.Set(n.Labels))
+		}
+	default:
+		return func(ns string) bool { return ns == gw.Namespace }
+	}
+}
+
+func (tr *translation) gatewayStatus() {
+	for _, gw := range tr.ourGateways {
+		key := nn(gw.Namespace, gw.Name)
+		st := &GatewayStatus{}
+		anyProgrammed := false
+		for _, ls := range tr.listeners[key] {
+			if ls.valid {
+				anyProgrammed = true
+			}
+			kinds := []gatewayv1.RouteGroupKind{}
+			if ls.proto != 0 {
+				g := gatewayv1.Group(router.GatewayGroup)
+				kinds = append(kinds, gatewayv1.RouteGroupKind{Group: &g, Kind: router.KindHTTPRoute})
+			}
+			st.Listeners = append(st.Listeners, gatewayv1.ListenerStatus{
+				Name: ls.l.Name, SupportedKinds: kinds, AttachedRoutes: ls.attached, Conditions: ls.conds,
+			})
+		}
+		st.Conditions = []metav1.Condition{
+			newCond(condAccepted, true, reasonAccepted, "", gw.Generation),
+			newCond(condProgrammed, anyProgrammed, pick(anyProgrammed, reasonProgrammed, reasonNoListeners), "", gw.Generation),
+		}
+		for _, a := range tr.t.Addresses {
+			typ := gatewayv1.HostnameAddressType
+			if net.ParseIP(a) != nil {
+				typ = gatewayv1.IPAddressType
+			}
+			st.Addresses = append(st.Addresses, gatewayv1.GatewayStatusAddress{Type: &typ, Value: a})
+		}
+		tr.res.Gateways[key] = st
+	}
+}
+
+// --- external backends -----------------------------------------------------
+
+func (tr *translation) externalBackends() {
+	live := map[string]bool{}
+	for i := range tr.in.ExternalBackends {
+		eb := &tr.in.ExternalBackends[i]
+		k := nn(eb.Namespace, eb.Name)
+		tr.extbs[k] = eb
+		id := "extb/" + eb.Namespace + "/" + eb.Name
+		live[id] = true
+		pool, specErr, refErr := tr.buildExternal(eb, id)
+		gen := eb.Generation
+		switch {
+		case specErr != nil:
+			tr.res.ExternalBackends[k] = []metav1.Condition{
+				newCond(condAccepted, false, reasonInvalid, specErr.Error(), gen),
+				newCond(condResolvedRefs, false, reasonInvalid, "", gen),
+			}
+			delete(tr.t.lkgPools, id)
+		case refErr != nil:
+			msg := refErr.Error()
+			if lkg, ok := tr.t.lkgPools[id]; ok {
+				tr.res.IR.Backends[id] = lkg
+				tr.extbPools[k] = id
+				msg += " (serving last-known-good configuration)"
+			}
+			tr.res.ExternalBackends[k] = []metav1.Condition{
+				newCond(condAccepted, true, reasonAccepted, "", gen),
+				newCond(condResolvedRefs, false, reasonInvalidSecretRef, msg, gen),
+			}
+		default:
+			tr.t.lkgPools[id] = pool
+			tr.res.IR.Backends[id] = pool
+			tr.extbPools[k] = id
+			tr.res.ExternalBackends[k] = []metav1.Condition{
+				newCond(condAccepted, true, reasonAccepted, "", gen),
+				newCond(condResolvedRefs, true, reasonResolvedRefs, "", gen),
+			}
+		}
+	}
+	for id := range tr.t.lkgPools {
+		if !live[id] {
+			delete(tr.t.lkgPools, id)
+		}
+	}
+}
+
+func (tr *translation) buildExternal(eb *v1alpha1.ExternalBackend, id string) (pool *router.BackendPool, specErr, refErr error) {
+	pool = &router.BackendPool{ID: id}
+	for _, e := range eb.Spec.Endpoints {
+		u, err := url.Parse(e.URL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("invalid endpoint url %q", e.URL), nil
+		}
+		w := int32(1)
+		if e.Weight != nil {
+			w = *e.Weight
+		}
+		pool.Endpoints = append(pool.Endpoints, router.Endpoint{ID: u.Scheme + "://" + u.Host, Scheme: u.Scheme, Host: u.Host, Weight: w})
+	}
+	if t := eb.Spec.Transport; t != nil {
+		pool.Transport.EnableH2C = t.EnableH2C
+		if t.MaxIdleConnsPerHost != nil {
+			pool.Transport.MaxIdleConnsPerHost = int(*t.MaxIdleConnsPerHost)
+		}
+		if t.DialTimeout != "" {
+			d, err := time.ParseDuration(t.DialTimeout)
+			if err != nil || d <= 0 {
+				return nil, fmt.Errorf("invalid transport.dialTimeout %q", t.DialTimeout), nil
+			}
+			pool.Transport.DialTimeout = d
+		}
+	}
+	if t := eb.Spec.TLS; t != nil {
+		pool.Transport.InsecureSkipVerify = t.InsecureSkipVerify
+		pool.Transport.ServerName = t.ServerName
+		if ref := t.CASecretRef; ref != nil {
+			key := ref.Key
+			if key == "" {
+				key = "ca.crt"
+			}
+			ca, err := tr.secretValue(eb.Namespace, ref.Name, key)
+			if err != nil {
+				refErr = err
+			} else {
+				pool.Transport.CAPEM = ca
+			}
+		}
+	}
+	for _, ah := range eb.Spec.AuthHeaders {
+		v, err := tr.secretValue(eb.Namespace, ah.SecretKeyRef.Name, ah.SecretKeyRef.Key)
+		if err != nil {
+			if refErr == nil {
+				refErr = fmt.Errorf("authHeaders[%s]: %w", ah.Header, err)
+			}
+			continue
+		}
+		pool.AuthHeaders = append(pool.AuthHeaders, router.AuthHeader{
+			Name: ah.Header, Value: ah.Prefix + strings.TrimRight(string(v), "\r\n"),
+		})
+	}
+	return pool, nil, refErr
+}
+
+// --- policies ----------------------------------------------------------------
+
+type policyState struct {
+	obj      *v1alpha1.ExonPolicy
+	cfg      *router.PolicyConfig
+	err      error
+	targets  []router.TargetRef
+	refIndex int // index into the conflict-resolution slice, -1 if invalid
+	rules    []string
+}
+
+func normalizeTarget(ns string, t v1alpha1.PolicyTargetReference) router.TargetRef {
+	tr := router.TargetRef{Kind: t.Kind, Namespace: ns, Name: t.Name, Group: t.Group}
+	switch t.Kind {
+	case router.KindHTTPRoute:
+		tr.Group = router.GatewayGroup
+	case router.KindService:
+		tr.Group = ""
+	case router.KindExternalBackend:
+		tr.Group = router.ExonGroup
+	}
+	if t.SectionName != nil {
+		tr.SectionName = *t.SectionName
+	}
+	return tr
+}
+
+func (tr *translation) policies() ([]*policyState, map[router.TargetRef]int, map[int]bool) {
+	var states []*policyState
+	var refs []router.PolicyRef
+	var refOwner []*policyState
+	for i := range tr.in.Policies {
+		p := &tr.in.Policies[i]
+		ps := &policyState{obj: p, refIndex: -1}
+		states = append(states, ps)
+		for _, t := range p.Spec.TargetRefs {
+			ps.targets = append(ps.targets, normalizeTarget(p.Namespace, t))
+		}
+		var spec router.PolicySpec
+		raw, err := json.Marshal(p.Spec)
+		if err == nil {
+			err = json.Unmarshal(raw, &spec)
+		}
+		if err != nil {
+			ps.err = fmt.Errorf("spec: %w", err)
+			continue
+		}
+		auth := ""
+		if c := p.Spec.Cancellation; c != nil && c.Telemetry != nil && c.Telemetry.AuthSecretRef != nil {
+			ref := c.Telemetry.AuthSecretRef
+			v, err := tr.secretValue(p.Namespace, ref.Name, ref.Key)
+			if err != nil {
+				ps.err = fmt.Errorf("cancellation.telemetry.authSecretRef: %w", err)
+				continue
+			}
+			auth = strings.TrimRight(string(v), "\r\n")
+		}
+		cfg, err := spec.Build(p.Namespace+"/"+p.Name, auth)
+		if err != nil {
+			ps.err = err
+			continue
+		}
+		ps.cfg = &cfg
+		ps.refIndex = len(refs)
+		refs = append(refs, router.PolicyRef{Namespace: p.Namespace, Name: p.Name, Created: p.CreationTimestamp.Time, Targets: ps.targets})
+		refOwner = append(refOwner, ps)
+	}
+	owners, conflicted := router.ResolveConflicts(refs)
+	// Re-key owners/conflicts to indices into states.
+	stateIdx := map[*policyState]int{}
+	for i, s := range states {
+		stateIdx[s] = i
+	}
+	out := make(map[router.TargetRef]int, len(owners))
+	for t, ri := range owners {
+		out[t] = stateIdx[refOwner[ri]]
+	}
+	conf := map[int]bool{}
+	for ri := range conflicted {
+		conf[stateIdx[refOwner[ri]]] = true
+	}
+	return states, out, conf
+}
+
+func (tr *translation) targetExists(t router.TargetRef) bool {
+	switch t.Kind {
+	case router.KindHTTPRoute:
+		_, ok := tr.routesByNN[nn(t.Namespace, t.Name)]
+		return ok
+	case router.KindService:
+		_, ok := tr.services[nn(t.Namespace, t.Name)]
+		return ok
+	case router.KindExternalBackend:
+		_, ok := tr.extbs[nn(t.Namespace, t.Name)]
+		return ok
+	}
+	return false
+}
+
+func (tr *translation) policyStatus(states []*policyState, conflicted map[int]bool) {
+	for i, ps := range states {
+		p := ps.obj
+		gen := p.Generation
+		k := nn(p.Namespace, p.Name)
+		switch {
+		case ps.err != nil:
+			tr.res.Policies[k] = []metav1.Condition{
+				newCond(condAccepted, false, reasonInvalid, ps.err.Error(), gen),
+				newCond(condProgrammed, false, reasonInvalid, "", gen),
+			}
+		case conflicted[i]:
+			tr.res.Policies[k] = []metav1.Condition{
+				newCond(condAccepted, false, reasonConflicted, "an older ExonPolicy already targets the same object", gen),
+				newCond(condProgrammed, false, reasonConflicted, "", gen),
+			}
+		default:
+			exists := false
+			for _, t := range ps.targets {
+				if tr.targetExists(t) {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				tr.res.Policies[k] = []metav1.Condition{
+					newCond(condAccepted, false, reasonTargetNotFound, "no targetRef resolves to an existing object", gen),
+					newCond(condProgrammed, false, reasonTargetNotFound, "", gen),
+				}
+				continue
+			}
+			bound := len(ps.rules) > 0
+			msg := ""
+			if bound {
+				msg = fmt.Sprintf("governing %d route rule(s)", len(ps.rules))
+				sort.Strings(ps.rules)
+				tr.res.PolicyRules[p.Namespace+"/"+p.Name] = ps.rules
+			}
+			tr.res.Policies[k] = []metav1.Condition{
+				newCond(condAccepted, true, reasonAccepted, "", gen),
+				newCond(condProgrammed, bound, pick(bound, reasonProgrammed, reasonNoAttachedRoutes), msg, gen),
+			}
+		}
+	}
+}
+
+// --- routes ------------------------------------------------------------------
+
+func olderThan(a, b *metav1.ObjectMeta) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	if a.Namespace != b.Namespace {
+		return a.Namespace < b.Namespace
+	}
+	return a.Name < b.Name
+}
+
+type routeIssue struct{ reason, msg string }
+
+func (tr *translation) routes(policies []*policyState, owners map[router.TargetRef]int) {
+	routes := make([]*gatewayv1.HTTPRoute, 0, len(tr.in.HTTPRoutes))
+	for i := range tr.in.HTTPRoutes {
+		routes = append(routes, &tr.in.HTTPRoutes[i])
+	}
+	sort.Slice(routes, func(a, b int) bool { return olderThan(&routes[a].ObjectMeta, &routes[b].ObjectMeta) })
+	order := 0
+	for _, rt := range routes {
+		parents, protos, hosts, anyHost := tr.attach(rt)
+		if len(parents) == 0 {
+			continue // not ours
+		}
+		accepted := false
+		for _, p := range parents {
+			if p.accepted {
+				accepted = true
+			}
+		}
+		unsupported := unsupportedFeature(rt)
+		var refIssue *routeIssue
+		var rules []router.RouteRule
+		if accepted && unsupported == "" {
+			rules, refIssue = tr.routeRules(rt, protos, hosts, anyHost, policies, owners, &order)
+		}
+		statuses := make([]gatewayv1.RouteParentStatus, 0, len(parents))
+		for _, p := range parents {
+			gen := rt.Generation
+			var conds []metav1.Condition
+			switch {
+			case !p.accepted:
+				conds = append(conds, newCond(condAccepted, false, p.reason, p.msg, gen))
+			case unsupported != "":
+				conds = append(conds, newCond(condAccepted, false, reasonUnsupportedValue, unsupported, gen))
+			default:
+				conds = append(conds, newCond(condAccepted, true, reasonAccepted, "", gen))
+			}
+			if refIssue != nil {
+				conds = append(conds, newCond(condResolvedRefs, false, refIssue.reason, refIssue.msg, gen))
+			} else {
+				conds = append(conds, newCond(condResolvedRefs, true, reasonResolvedRefs, "", gen))
+			}
+			statuses = append(statuses, gatewayv1.RouteParentStatus{
+				ParentRef: p.ref, ControllerName: gatewayv1.GatewayController(tr.t.ControllerName), Conditions: conds,
+			})
+		}
+		tr.res.Routes[nn(rt.Namespace, rt.Name)] = statuses
+		if accepted && unsupported == "" {
+			tr.res.IR.Rules = append(tr.res.IR.Rules, rules...)
+		}
+	}
+}
+
+type parentResult struct {
+	ref      gatewayv1.ParentReference
+	accepted bool
+	reason   string
+	msg      string
+}
+
+// attach evaluates every parentRef that names one of our Gateways. It
+// returns per-parent results, the union of attached listener protocols and
+// the union of effective hostnames (anyHost when unrestricted).
+func (tr *translation) attach(rt *gatewayv1.HTTPRoute) (parents []parentResult, protos router.Protocol, hosts []string, anyHost bool) {
+	hostSet := map[string]bool{}
+	for _, pr := range rt.Spec.ParentRefs {
+		if pr.Group != nil && string(*pr.Group) != router.GatewayGroup {
+			continue
+		}
+		if pr.Kind != nil && string(*pr.Kind) != "Gateway" {
+			continue
+		}
+		ns := rt.Namespace
+		if pr.Namespace != nil && *pr.Namespace != "" {
+			ns = string(*pr.Namespace)
+		}
+		states, ours := tr.listeners[nn(ns, string(pr.Name))]
+		if !ours {
+			continue
+		}
+		res := parentResult{ref: pr, reason: reasonNoMatchingParent, msg: "no listener matches sectionName/port"}
+		matchedListener, allowed := false, false
+		for _, ls := range states {
+			if pr.SectionName != nil && *pr.SectionName != ls.l.Name {
+				continue
+			}
+			if pr.Port != nil && *pr.Port != ls.l.Port {
+				continue
+			}
+			matchedListener = true
+			if !ls.valid || !ls.nsAllowed(rt.Namespace) {
+				continue
+			}
+			allowed = true
+			hs, ok := intersectHosts(ls.l.Hostname, rt.Spec.Hostnames)
+			if !ok {
+				continue
+			}
+			res.accepted = true
+			ls.attached++
+			protos |= ls.proto
+			if hs == nil {
+				anyHost = true
+			}
+			for _, h := range hs {
+				hostSet[h] = true
+			}
+		}
+		if !res.accepted && matchedListener {
+			if allowed {
+				res.reason, res.msg = reasonNoMatchingHost, "no listener hostname intersects the route hostnames"
+			} else {
+				res.reason, res.msg = reasonNotAllowed, "listeners do not allow routes from this namespace or are not programmed"
+			}
+		}
+		if res.accepted {
+			res.reason, res.msg = reasonAccepted, ""
+		}
+		parents = append(parents, res)
+	}
+	if !anyHost {
+		for h := range hostSet {
+			hosts = append(hosts, h)
+		}
+		sort.Strings(hosts)
+	}
+	return parents, protos, hosts, anyHost
+}
+
+// hostCovers reports whether pattern (possibly "*.x") covers host.
+func hostCovers(pattern, host string) bool {
+	if pattern == host {
+		return true
+	}
+	if strings.HasPrefix(pattern, "*.") {
+		suffix := pattern[1:] // ".x"
+		if strings.HasPrefix(host, "*.") {
+			return strings.HasSuffix(host[1:], suffix) && len(host) > len(pattern)
+		}
+		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
+	}
+	return false
+}
+
+// intersectHosts returns the effective hostnames of a route on a listener;
+// nil with ok=true means "any host".
+func intersectHosts(listener *gatewayv1.Hostname, route []gatewayv1.Hostname) ([]string, bool) {
+	lh := ""
+	if listener != nil {
+		lh = strings.ToLower(string(*listener))
+	}
+	if len(route) == 0 {
+		if lh == "" {
+			return nil, true
+		}
+		return []string{lh}, true
+	}
+	var out []string
+	for _, h := range route {
+		rh := strings.ToLower(string(h))
+		switch {
+		case lh == "":
+			out = append(out, rh)
+		case hostCovers(lh, rh):
+			out = append(out, rh)
+		case hostCovers(rh, lh):
+			out = append(out, lh)
+		}
+	}
+	return out, len(out) > 0
+}
+
+// unsupportedFeature returns a message for the first unsupported field.
+func unsupportedFeature(rt *gatewayv1.HTTPRoute) string {
+	for ri, r := range rt.Spec.Rules {
+		for _, m := range r.Matches {
+			if m.Path != nil && m.Path.Type != nil && *m.Path.Type != gatewayv1.PathMatchPathPrefix && *m.Path.Type != gatewayv1.PathMatchExact {
+				return fmt.Sprintf("rules[%d]: path match type %s is not supported", ri, *m.Path.Type)
+			}
+			for _, h := range m.Headers {
+				if h.Type != nil && *h.Type != gatewayv1.HeaderMatchExact {
+					return fmt.Sprintf("rules[%d]: header match type %s is not supported", ri, *h.Type)
+				}
+			}
+			if len(m.QueryParams) > 0 {
+				return fmt.Sprintf("rules[%d]: queryParams matches are not supported", ri)
+			}
+		}
+		for _, f := range r.Filters {
+			switch f.Type {
+			case gatewayv1.HTTPRouteFilterRequestHeaderModifier, gatewayv1.HTTPRouteFilterResponseHeaderModifier, gatewayv1.HTTPRouteFilterURLRewrite:
+			default:
+				return fmt.Sprintf("rules[%d]: filter %s is not supported", ri, f.Type)
+			}
+		}
+		for bi, b := range r.BackendRefs {
+			if len(b.Filters) > 0 {
+				return fmt.Sprintf("rules[%d].backendRefs[%d]: per-backend filters are not supported", ri, bi)
+			}
+		}
+	}
+	return ""
+}
+
+func headerMod(f *gatewayv1.HTTPHeaderFilter) *router.HeaderModifier {
+	if f == nil {
+		return nil
+	}
+	m := &router.HeaderModifier{Remove: append([]string(nil), f.Remove...)}
+	for _, h := range f.Set {
+		m.Set = append(m.Set, router.HeaderValue{Name: string(h.Name), Value: h.Value})
+	}
+	for _, h := range f.Add {
+		m.Add = append(m.Add, router.HeaderValue{Name: string(h.Name), Value: h.Value})
+	}
+	return m
+}
+
+func (tr *translation) routeRules(rt *gatewayv1.HTTPRoute, protos router.Protocol, hosts []string, anyHost bool,
+	policies []*policyState, owners map[router.TargetRef]int, order *int) ([]router.RouteRule, *routeIssue) {
+	var issue *routeIssue
+	var out []router.RouteRule
+	for ri, r := range rt.Spec.Rules {
+		ruleName, section := strconv.Itoa(ri), ""
+		if r.Name != nil && *r.Name != "" {
+			ruleName, section = string(*r.Name), string(*r.Name)
+		}
+		*order++
+		rr := router.RouteRule{
+			Key:       rt.Namespace + "/" + rt.Name + "/" + ruleName,
+			Namespace: rt.Namespace, Route: rt.Name, Rule: ruleName,
+			Protocols: protos, Order: *order,
+		}
+		if !anyHost {
+			rr.Hostnames = hosts
+		}
+		for _, m := range r.Matches {
+			rm := router.Match{}
+			if m.Method != nil {
+				rm.Method = string(*m.Method)
+			}
+			if m.Path != nil {
+				if m.Path.Value != nil {
+					rm.Path.Value = *m.Path.Value
+				}
+				if m.Path.Type != nil && *m.Path.Type == gatewayv1.PathMatchExact {
+					rm.Path.Type = router.PathExact
+				}
+			}
+			for _, h := range m.Headers {
+				rm.Headers = append(rm.Headers, router.HeaderMatch{Name: string(h.Name), Value: h.Value})
+			}
+			rr.Matches = append(rr.Matches, rm)
+		}
+		for _, f := range r.Filters {
+			switch f.Type {
+			case gatewayv1.HTTPRouteFilterRequestHeaderModifier:
+				rr.RequestHeaders = headerMod(f.RequestHeaderModifier)
+			case gatewayv1.HTTPRouteFilterResponseHeaderModifier:
+				rr.ResponseHeaders = headerMod(f.ResponseHeaderModifier)
+			case gatewayv1.HTTPRouteFilterURLRewrite:
+				if u := f.URLRewrite; u != nil {
+					rw := &router.URLRewrite{}
+					if u.Hostname != nil {
+						rw.Hostname = string(*u.Hostname)
+					}
+					if p := u.Path; p != nil {
+						switch p.Type {
+						case gatewayv1.FullPathHTTPPathModifier:
+							rw.ReplaceFullPath = p.ReplaceFullPath
+						case gatewayv1.PrefixMatchHTTPPathModifier:
+							rw.ReplacePrefixMatch = p.ReplacePrefixMatch
+						}
+					}
+					rr.URLRewrite = rw
+				}
+			}
+		}
+		var targets []router.TargetRef
+		for _, b := range r.BackendRefs {
+			id, target, iss := tr.resolveBackend(rt.Namespace, b.BackendObjectReference)
+			if iss != nil {
+				if issue == nil {
+					issue = iss
+				}
+				continue
+			}
+			targets = append(targets, target)
+			w := int32(1)
+			if b.Weight != nil {
+				w = *b.Weight
+			}
+			rr.Backends = append(rr.Backends, router.BackendRef{BackendID: id, Weight: w})
+		}
+		if pi := router.SelectPolicy(owners, rt.Namespace, rt.Name, section, targets); pi >= 0 {
+			ps := policies[pi]
+			rr.Policy = ps.cfg
+			ps.rules = append(ps.rules, rr.Key)
+		}
+		out = append(out, rr)
+	}
+	return out, issue
+}
+
+func (tr *translation) resolveBackend(routeNS string, ref gatewayv1.BackendObjectReference) (string, router.TargetRef, *routeIssue) {
+	group, kind := "", router.KindService
+	if ref.Group != nil {
+		group = string(*ref.Group)
+	}
+	if ref.Kind != nil {
+		kind = string(*ref.Kind)
+	}
+	ns := routeNS
+	if ref.Namespace != nil && *ref.Namespace != "" {
+		ns = string(*ref.Namespace)
+	}
+	name := string(ref.Name)
+	switch {
+	case group == "" && kind == router.KindService:
+		target := router.TargetRef{Group: "", Kind: router.KindService, Namespace: ns, Name: name}
+		if !tr.granted(router.GatewayGroup, router.KindHTTPRoute, routeNS, "", router.KindService, ns, name) {
+			return "", target, &routeIssue{reasonRefNotPermitted, fmt.Sprintf("backendRef to Service %s/%s not permitted by any ReferenceGrant", ns, name)}
+		}
+		if ref.Port == nil {
+			return "", target, &routeIssue{reasonUnsupportedValue, fmt.Sprintf("backendRef to Service %s/%s requires a port", ns, name)}
+		}
+		id, err := tr.servicePool(ns, name, int32(*ref.Port))
+		if err != nil {
+			return "", target, &routeIssue{reasonBackendNotFound, err.Error()}
+		}
+		return id, target, nil
+	case group == router.ExonGroup && kind == router.KindExternalBackend:
+		target := router.TargetRef{Group: router.ExonGroup, Kind: router.KindExternalBackend, Namespace: ns, Name: name}
+		if !tr.granted(router.GatewayGroup, router.KindHTTPRoute, routeNS, router.ExonGroup, router.KindExternalBackend, ns, name) {
+			return "", target, &routeIssue{reasonRefNotPermitted, fmt.Sprintf("backendRef to ExternalBackend %s/%s not permitted by any ReferenceGrant", ns, name)}
+		}
+		k := nn(ns, name)
+		if _, ok := tr.extbs[k]; !ok {
+			return "", target, &routeIssue{reasonBackendNotFound, fmt.Sprintf("ExternalBackend %s/%s not found", ns, name)}
+		}
+		id := tr.extbPools[k]
+		if id == "" {
+			return "", target, &routeIssue{reasonBackendNotFound, fmt.Sprintf("ExternalBackend %s/%s has unresolved references", ns, name)}
+		}
+		return id, target, nil
+	default:
+		return "", router.TargetRef{}, &routeIssue{reasonInvalidKind, fmt.Sprintf("unsupported backendRef kind %s/%s", group, kind)}
+	}
+}
+
+// servicePool builds (once per snapshot) the pool for a Service port from
+// its ready EndpointSlice endpoints.
+func (tr *translation) servicePool(ns, name string, port int32) (string, error) {
+	id := fmt.Sprintf("svc/%s/%s/%d", ns, name, port)
+	if _, ok := tr.res.IR.Backends[id]; ok {
+		return id, nil
+	}
+	svc, ok := tr.services[nn(ns, name)]
+	if !ok {
+		return "", fmt.Errorf("service %s/%s not found", ns, name)
+	}
+	var sp *corev1.ServicePort
+	for i := range svc.Spec.Ports {
+		if svc.Spec.Ports[i].Port == port {
+			sp = &svc.Spec.Ports[i]
+			break
+		}
+	}
+	if sp == nil {
+		return "", fmt.Errorf("service %s/%s has no port %d", ns, name, port)
+	}
+	pool := &router.BackendPool{ID: id}
+	scheme := "http"
+	if sp.AppProtocol != nil {
+		switch strings.ToLower(*sp.AppProtocol) {
+		case "https":
+			scheme = "https"
+		case "kubernetes.io/h2c", "h2c":
+			pool.Transport.EnableH2C = true
+		}
+	}
+	seen := map[string]bool{}
+	for _, es := range tr.slices[nn(ns, name)] {
+		if es.AddressType == discoveryv1.AddressTypeFQDN {
+			continue
+		}
+		var epPort int32 = -1
+		for _, p := range es.Ports {
+			pn := ""
+			if p.Name != nil {
+				pn = *p.Name
+			}
+			if pn == sp.Name && p.Port != nil {
+				epPort = *p.Port
+				break
+			}
+		}
+		if epPort < 0 {
+			continue
+		}
+		for _, ep := range es.Endpoints {
+			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
+				continue
+			}
+			for _, addr := range ep.Addresses {
+				host := net.JoinHostPort(addr, strconv.Itoa(int(epPort)))
+				if seen[host] {
+					continue
+				}
+				seen[host] = true
+				pool.Endpoints = append(pool.Endpoints, router.Endpoint{ID: host, Scheme: scheme, Host: host, Weight: 1})
+			}
+		}
+	}
+	sort.Slice(pool.Endpoints, func(a, b int) bool { return pool.Endpoints[a].ID < pool.Endpoints[b].ID })
+	tr.res.IR.Backends[id] = pool
+	return id, nil
+}

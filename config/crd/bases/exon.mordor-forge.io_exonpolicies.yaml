@@ -1,0 +1,411 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: exonpolicies.exon.mordor-forge.io
+spec:
+  group: exon.mordor-forge.io
+  names:
+    categories:
+    - gateway-api
+    kind: ExonPolicy
+    listKind: ExonPolicyList
+    plural: exonpolicies
+    shortNames:
+    - exp
+    - exonpol
+    singular: exonpolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.targetRefs[0].name
+      name: TARGET
+      type: string
+    - jsonPath: .status.governors[0].mode
+      name: MODE
+      type: string
+    - jsonPath: .status.governors[0].activeTauSeconds
+      name: TAU
+      type: number
+    - jsonPath: .status.governors[0].muHat
+      name: MU_HAT
+      type: number
+    - jsonPath: .status.governors[0].cvMix2Hat
+      name: CV2
+      type: number
+    - jsonPath: .status.governors[0].predRhoEff
+      name: RHO_EFF
+      type: number
+    - jsonPath: .status.governors[0].daf
+      name: DAF
+      type: number
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ExonPolicy attaches BPRG governance to HTTPRoutes, Services or
+          ExternalBackends.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ExonPolicySpec replaces static timeouts/retries on its targets with the
+              Bio-Proofreading Renewal Governor.
+            properties:
+              cancellation:
+                description: CancellationSpec configures abort semantics.
+                properties:
+                  defaultLeakPrior:
+                    description: 'DefaultLeakPrior: 0.0 prompt GPU/local, 0.15 HTTP/2
+                      cancel, 0.50 conservative.'
+                    maximum: 1
+                    minimum: 0
+                    type: number
+                  excludePreviousEndpoint:
+                    type: boolean
+                  telemetry:
+                    description: TelemetrySpec configures inbound utilization telemetry.
+                    properties:
+                      authSecretRef:
+                        description: AuthSecretRef holds a full Authorization header
+                          value.
+                        properties:
+                          key:
+                            maxLength: 253
+                            type: string
+                          name:
+                            maxLength: 253
+                            type: string
+                        type: object
+                      mode:
+                        default: SelfEstimated
+                        enum:
+                        - SelfEstimated
+                        - MetricsAPI
+                        type: string
+                      pollInterval:
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                        type: string
+                      query:
+                        description: Query must return a scalar in [0, 1].
+                        type: string
+                      queryURL:
+                        description: |-
+                          QueryURL is the /api/v1/query base URL (VictoriaMetrics, Prometheus,
+                          Mimir, Thanos, Cortex).
+                        type: string
+                      rhoIsEffective:
+                        type: boolean
+                    type: object
+                type: object
+              classifier:
+                description: ClassifierSpec maps upstream responses to governor outcomes.
+                properties:
+                  errorStatusCodes:
+                    items:
+                      format: int32
+                      type: integer
+                    type: array
+                  grpcErrorCodes:
+                    items:
+                      format: int32
+                      type: integer
+                    type: array
+                  jsonRPCErrorAsErr:
+                    type: boolean
+                  retryTransportErrors:
+                    type: boolean
+                type: object
+              debugHeaders:
+                description: DebugHeaders adds X-Exon-* diagnostic response headers.
+                type: boolean
+              enabled:
+                default: true
+                description: Enabled=false observes passively without aborting.
+                type: boolean
+              governor:
+                description: GovernorSpec overrides BPRG-1.0 defaults.
+                properties:
+                  defaultTOn:
+                    type: string
+                  deltaInv:
+                    type: number
+                  deltaSep:
+                    type: number
+                  deltaSub:
+                    type: number
+                  epsilonFull:
+                    type: number
+                  epsilonP:
+                    type: number
+                  gammaKeep:
+                    type: number
+                  gammaSuper:
+                    type: number
+                  jitterHigh:
+                    type: number
+                  jitterLow:
+                    type: number
+                  maxAttempts:
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  muMin:
+                    type: number
+                  nWarmup:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  pFinMin:
+                    type: number
+                  rhoCrit:
+                    description: RhoCrit is the critical utilization; validated by
+                      the governor.
+                    type: number
+                  tMax:
+                    type: string
+                  tMin:
+                    type: string
+                  updateEvery:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
+              idempotency:
+                description: IdempotencySpec configures the fail-closed retry eligibility
+                  gate.
+                properties:
+                  allowNonStandardIdempotentMethods:
+                    description: |-
+                      AllowNonStandardIdempotentMethods explicitly opts methods such as POST
+                      into resetting (stateless LLM / MCP reads).
+                    items:
+                      type: string
+                    type: array
+                  idempotencyKeyHeader:
+                    description: IdempotencyKeyHeader, when present on a request,
+                      makes it eligible.
+                    type: string
+                  maxRetryBodyBytes:
+                    default: 262144
+                    description: MaxRetryBodyBytes caps the buffered replay body;
+                      larger bodies run once.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  safeMethods:
+                    default:
+                    - GET
+                    - HEAD
+                    - OPTIONS
+                    description: SafeMethods are always eligible for abort-and-restart.
+                    items:
+                      type: string
+                    type: array
+                type: object
+              streaming:
+                description: StreamingSpec selects what the attempt timer governs.
+                properties:
+                  maxResponseBufferBytes:
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  mode:
+                    default: TTFB
+                    enum:
+                    - TTFB
+                    - Buffered
+                    type: string
+                type: object
+              targetRefs:
+                description: TargetRefs are the attachment points.
+                items:
+                  description: |-
+                    PolicyTargetReference identifies the object an ExonPolicy attaches to
+                    (Gateway API direct policy attachment, same namespace as the policy).
+                  properties:
+                    group:
+                      description: |-
+                        Group of the target: gateway.networking.k8s.io (HTTPRoute), "" (Service)
+                        or exon.mordor-forge.io (ExternalBackend).
+                      maxLength: 253
+                      type: string
+                    kind:
+                      description: Kind of the target.
+                      enum:
+                      - HTTPRoute
+                      - Service
+                      - ExternalBackend
+                      type: string
+                    name:
+                      description: Name of the target.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    sectionName:
+                      description: SectionName optionally selects a named HTTPRoute
+                        rule.
+                      maxLength: 253
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  type: object
+                maxItems: 16
+                minItems: 1
+                type: array
+            required:
+            - targetRefs
+            type: object
+          status:
+            description: ExonPolicyStatus reports attachment and live governor state.
+            properties:
+              conditions:
+                description: 'Conditions: Accepted, Programmed.'
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              governors:
+                description: Governors are refreshed every status-sync interval or
+                  on mode change.
+                items:
+                  description: GovernorStatus is a throttled snapshot of one route
+                    governor.
+                  properties:
+                    activeTauSeconds:
+                      type: number
+                    cvMix2Hat:
+                      type: number
+                    daf:
+                      type: number
+                    deltaSep:
+                      type: number
+                    events:
+                      format: int64
+                      type: integer
+                    lastUpdated:
+                      format: date-time
+                      type: string
+                    leakEst:
+                      type: number
+                    mode:
+                      type: string
+                    muHat:
+                      type: number
+                    predGecPerSec:
+                      type: number
+                    predRhoEff:
+                      type: number
+                    rhoEst:
+                      type: number
+                    routeKey:
+                      type: string
+                    tFHatSeconds:
+                      type: number
+                    tSHatSeconds:
+                      type: number
+                    timerActive:
+                      type: boolean
+                  required:
+                  - activeTauSeconds
+                  - cvMix2Hat
+                  - daf
+                  - deltaSep
+                  - events
+                  - lastUpdated
+                  - leakEst
+                  - mode
+                  - muHat
+                  - predGecPerSec
+                  - predRhoEff
+                  - rhoEst
+                  - routeKey
+                  - tFHatSeconds
+                  - tSHatSeconds
+                  - timerActive
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
