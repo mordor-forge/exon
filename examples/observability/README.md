@@ -21,3 +21,15 @@ exon_governor_active_tau_seconds         # current adaptive cutoff (0 = dormant)
 sum by (route) (rate(exon_gateway_attempts_total{attempt_outcome="abort"}[5m]))
 histogram_quantile(0.99, sum by (le, route) (rate(exon_gateway_request_duration_seconds_bucket[5m])))
 ```
+
+## Operational notes (VictoriaMetrics & Cilium)
+
+- **VictoriaMetrics `MetricsAPI` lag:** VictoriaMetrics defaults to
+  `-search.latencyOffset=30s` on `/api/v1/query`. Pass `?latency_offset=0s`
+  (or `?latency_offset=0s&nocache=1`) in `ExonPolicy.spec.cancellation.telemetry.queryURL`
+  when faster overload reaction is needed, and set `rhoIsEffective: true` for
+  live observed utilization metrics.
+- **CNI NetworkPolicies (Cilium):** Cilium evaluates L4 egress policies
+  post-DNAT against the target container port rather than the Service port
+  (for example, VictoriaMetrics `vmsingle` Service `:8428` may forward to pod
+  `targetPort: 8429`). Allow the container port in egress rules.

@@ -209,6 +209,20 @@ With `debugHeaders: true`, responses carry `X-Exon-Mode`, `X-Exon-Attempts`,
 | `cancellation.telemetry` | `mode: SelfEstimated` or `MetricsAPI`. MetricsAPI takes `queryURL`, `query`, `authSecretRef`, `rhoIsEffective` and `pollInterval`, and works with any Prometheus-compatible `/api/v1/query` endpoint. |
 | `governor` | `rhoCrit`, `maxAttempts`, `tMin`, `tMax`, `nWarmup`, `updateEvery`, `muMin`, `deltaInv`, `deltaSep`, `deltaSub`, `gammaSuper`, `gammaKeep`, `pFinMin`, `epsilonP`, `epsilonFull`, `jitterLow`, `jitterHigh`, `defaultTOn` |
 
+Operational notes for `MetricsAPI`:
+
+- **Set `rhoIsEffective: true` for live observed backend metrics** (GPU
+  KV-cache / active slots, CPU, memory) scraped while exon is governing
+  traffic. When `rhoIsEffective` is `false` (default), BPRG treats the scalar
+  as the ungoverned baseline load $\rho_0$ and scales it by its cancellation
+  speedup — which under prompt cancellation (`defaultLeakPrior` small) can
+  predict a much lower effective utilization than what is actually observed.
+- **VictoriaMetrics instant-query lag:** VictoriaMetrics applies a default
+  `-search.latencyOffset=30s` to `/api/v1/query`. Pass extra query parameters
+  on `queryURL` (for example `http://vmsingle.monitoring.svc:8428?latency_offset=0s&nocache=1`)
+  when sub-30s overload reaction is needed; exon preserves both base path
+  prefixes (such as `/select/0/prometheus`) and query parameters on `queryURL`.
+
 The API server rejects out-of-range values at admission (OpenAPI bounds plus
 CEL rules), using the SPEC §2.2 ranges: `rhoCrit` in (0.06, 0.95], `muMin` in
 [0, 1), `pFinMin` and `jitterLow` in (0, 1], `epsilonP + epsilonFull <= 1`,
@@ -254,8 +268,15 @@ An out-of-cluster upstream usable as an HTTPRoute `backendRef`
 - `tls`: `caSecretRef` (`name` required, `key` defaults to `ca.crt`),
   `serverName`, `insecureSkipVerify`.
 - `authHeaders[]`: header, prefix and `secretKeyRef` (`name` and `key` both
-  required), injected upstream and never logged.
+  required), injected upstream and never logged. Pair with a Gateway API
+  `RequestHeaderModifier` filter removing downstream `Authorization` /
+  proxy-identity headers when enforcing zero downstream-token passthrough.
 - `transport`: `enableH2C`, `maxIdleConnsPerHost`, `dialTimeout`.
+
+When fronting Host/SNI-strict reverse proxies (such as Tailscale Serve, Envoy
+or Caddy), set both `ExternalBackend.spec.tls.serverName` and a Gateway API
+`URLRewrite` `hostname` filter on the `HTTPRoute` rule so the upstream HTTP
+`Host` header matches TLS SNI.
 
 When a referenced Secret disappears, exon keeps serving the last-known-good
 pool.

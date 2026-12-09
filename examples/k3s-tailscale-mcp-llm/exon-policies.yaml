@@ -24,10 +24,14 @@ spec:
     telemetry:
       mode: SelfEstimated
       # Cluster utilization from any Prometheus-compatible /api/v1/query
-      # endpoint (VictoriaMetrics, Prometheus, Mimir, Thanos):
+      # endpoint (VictoriaMetrics, Prometheus, Mimir, Thanos).
+      # Set rhoIsEffective: true for live observed backend utilization (GPU
+      # KV-cache, active slots, CPU/memory). For VictoriaMetrics, append
+      # ?latency_offset=0s when sub-30s overload reaction is needed.
       # mode: MetricsAPI
-      # queryURL: http://vmsingle.monitoring.svc:8428
+      # queryURL: http://vmsingle.monitoring.svc:8428?latency_offset=0s
       # query: avg(vllm:gpu_cache_usage_perc)
+      # rhoIsEffective: true
       # pollInterval: 5s
   governor:
     rhoCrit: 0.80

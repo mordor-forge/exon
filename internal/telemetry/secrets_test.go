@@ -66,3 +66,37 @@ func TestConfigFormattingRedactsSecrets(t *testing.T) {
 		}
 	}
 }
+
+// Base path prefixes (e.g. VictoriaMetrics cluster /select/0/prometheus) and
+// extra query parameters (e.g. latency_offset=0s, nocache=1) must be preserved
+// when appending /api/v1/query.
+func TestPollerPreservesBasePathAndQueryParams(t *testing.T) {
+	var gotPath, gotQuery, gotOffset, gotNoCache string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.Query().Get("query")
+		gotOffset = r.URL.Query().Get("latency_offset")
+		gotNoCache = r.URL.Query().Get("nocache")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"scalar","result":[1,"0.73"]}}`))
+	}))
+	defer srv.Close()
+
+	p := NewMetricsAPIPoller(Config{
+		QueryURL:     srv.URL + "/select/0/prometheus/?latency_offset=0s&nocache=1",
+		Query:        "avg(gpu_util)",
+		PollInterval: time.Second,
+	})
+	if err := p.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if gotPath != "/select/0/prometheus/api/v1/query" {
+		t.Fatalf("path = %q, want /select/0/prometheus/api/v1/query", gotPath)
+	}
+	if gotQuery != "avg(gpu_util)" || gotOffset != "0s" || gotNoCache != "1" {
+		t.Fatalf("params = (query=%q, latency_offset=%q, nocache=%q)", gotQuery, gotOffset, gotNoCache)
+	}
+	rho, ok := p.Utilization()
+	if !ok || rho != 0.73 {
+		t.Fatalf("Utilization() = (%v, %v), want (0.73, true)", rho, ok)
+	}
+}

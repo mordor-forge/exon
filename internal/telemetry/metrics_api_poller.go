@@ -220,8 +220,17 @@ func ParseInstantQuery(body []byte) (float64, error) {
 func (p *MetricsAPIPoller) query(ctx context.Context) (float64, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.cfg.Timeout)
 	defer cancel()
-	u := strings.TrimRight(p.cfg.QueryURL, "/") + "/api/v1/query?query=" + url.QueryEscape(p.cfg.Query)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	parsed, err := url.Parse(p.cfg.QueryURL)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		// Never echo the configured URL, which may carry credentials or query tokens.
+		return 0, errors.New("telemetry: invalid query URL")
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/api/v1/query"
+	q := parsed.Query()
+	q.Set("query", p.cfg.Query)
+	parsed.RawQuery = q.Encode()
+	parsed.Fragment = ""
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		// The URL may carry credentials (userinfo or query tokens).
 		return 0, fmt.Errorf("telemetry: invalid query URL: %w", redactURLError(err))

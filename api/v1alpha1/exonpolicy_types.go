@@ -99,7 +99,9 @@ type TelemetrySpec struct {
 	// +optional
 	Mode string `json:"mode,omitempty"`
 	// QueryURL is the /api/v1/query base URL (VictoriaMetrics, Prometheus,
-	// Mimir, Thanos, Cortex).
+	// Mimir, Thanos, Cortex). Base path prefixes (such as VictoriaMetrics
+	// Cluster /select/0/prometheus) and extra query parameters (such as
+	// ?latency_offset=0s&nocache=1) are preserved.
 	// +kubebuilder:validation:MaxLength=2048
 	// +kubebuilder:validation:Pattern=`^(https?://\S+)?$`
 	// +optional
@@ -111,6 +113,10 @@ type TelemetrySpec struct {
 	// AuthSecretRef holds a full Authorization header value.
 	// +optional
 	AuthSecretRef *SecretKeySelector `json:"authSecretRef,omitempty"`
+	// RhoIsEffective tells the governor whether the reported utilization
+	// already includes exon's own traffic and retries. Set true for live
+	// observed backend metrics (GPU cache/slots, CPU, memory); leave false
+	// (default) only for ungoverned baseline arrival-load ratios rho_0.
 	// +optional
 	RhoIsEffective *bool `json:"rhoIsEffective,omitempty"`
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
