@@ -4,9 +4,15 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	"sigs.k8s.io/yaml"
+
+	"github.com/mordor-forge/exon/api/v1alpha1"
 )
 
 // readDocs splits a multi-document YAML file into generic objects.
@@ -59,6 +65,90 @@ func TestDeployManifestsNamespaces(t *testing.T) {
 			case !clusterScoped[kind] && ns != "exon-system":
 				t.Errorf("%s: namespaced %s must declare namespace exon-system, got %v", f, kind, ns)
 			}
+		}
+	}
+}
+
+// TestDeployGOMEMLIMIT keeps GOMEMLIMIT a literal the Go runtime accepts
+// (a Kubernetes suffix such as "Mi" is not) and below limits.memory, so the
+// GC has headroom before the OOM killer.
+func TestDeployGOMEMLIMIT(t *testing.T) {
+	var d appsv1.Deployment
+	raw, err := os.ReadFile("../../config/deploy/deployment.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(raw, &d); err != nil {
+		t.Fatal(err)
+	}
+	c := d.Spec.Template.Spec.Containers[0]
+	limit := c.Resources.Limits.Memory().Value()
+	var val string
+	for _, e := range c.Env {
+		if e.Name == "GOMEMLIMIT" {
+			if e.ValueFrom != nil {
+				t.Fatal("GOMEMLIMIT must be a literal, not valueFrom (100% of the limit leaves no headroom)")
+			}
+			val = e.Value
+		}
+	}
+	m := regexp.MustCompile(`^([0-9]+)(B|KiB|MiB|GiB)?$`).FindStringSubmatch(val)
+	if m == nil {
+		t.Fatalf("GOMEMLIMIT=%q is not a Go runtime size (use B, KiB, MiB or GiB)", val)
+	}
+	n, _ := strconv.ParseInt(m[1], 10, 64)
+	n <<= map[string]uint{"": 0, "B": 0, "KiB": 10, "MiB": 20, "GiB": 30}[m[2]]
+	if n >= limit || n < limit*3/4 {
+		t.Fatalf("GOMEMLIMIT=%s (%d B) should sit between 75%% and 100%% of limits.memory (%d B)", val, n, limit)
+	}
+}
+
+// TestDockerfileShipsOnlyExon: the runtime image carries the exon binary
+// alone; exonctl is an offline tool.
+func TestDockerfileShipsOnlyExon(t *testing.T) {
+	raw, err := os.ReadFile("../../Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var copies []string
+	for _, l := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(l, "COPY --from=build") {
+			copies = append(copies, strings.TrimSpace(l))
+		}
+	}
+	if len(copies) != 1 || copies[0] != "COPY --from=build /out/exon /exon" {
+		t.Fatalf("runtime stage must copy only /exon, got %q", copies)
+	}
+	if strings.Contains(string(raw), "./cmd/...") {
+		t.Fatal("build stage compiles every command; build ./cmd/exon only")
+	}
+}
+
+// TestExamplesOverlayConsistency guards the k3s overlay: JSON-RPC error
+// classification reads the body, so it needs Buffered streaming, and
+// resources must stay inside the overlay (LoadRestrictionsRootOnly).
+func TestExamplesOverlayConsistency(t *testing.T) {
+	dir := "../../examples/k3s-tailscale-mcp-llm"
+	for _, doc := range readDocs(t, filepath.Join(dir, "exon-policies.yaml")) {
+		raw, err := yaml.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p v1alpha1.ExonPolicy
+		if err := yaml.Unmarshal(raw, &p); err != nil {
+			t.Fatal(err)
+		}
+		c := p.Spec.Classifier
+		if c != nil && c.JSONRPCErrorAsErr != nil && *c.JSONRPCErrorAsErr &&
+			(p.Spec.Streaming == nil || p.Spec.Streaming.Mode != "Buffered") {
+			t.Errorf("%s: jsonRPCErrorAsErr needs streaming.mode: Buffered", p.Name)
+		}
+	}
+	k := readDocs(t, filepath.Join(dir, "kustomization.yaml"))[0]
+	res, _ := k["resources"].([]any)
+	for _, r := range res {
+		if s, _ := r.(string); strings.HasPrefix(s, "..") {
+			t.Errorf("resource %q is outside the overlay root", s)
 		}
 	}
 }

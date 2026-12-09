@@ -53,10 +53,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # Soft limit ~86% of limits.memory (256Mi), leaving headroom for
+            # non-heap memory so the GC works harder before the OOM killer.
+            # Keep it in step with resources.limits.memory.
             - name: GOMEMLIMIT
-              valueFrom:
-                resourceFieldRef:
-                  resource: limits.memory
+              value: 220MiB
           ports:
             - name: http
               containerPort: 8080

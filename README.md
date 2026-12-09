@@ -118,12 +118,12 @@ Prerequisites:
 ```sh
 kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
 
-# Build and push the multi-arch image (distroless, nonroot, ~40 MB)
+# Build and push the multi-arch image (distroless, nonroot, ships only /exon)
 docker buildx build --platform linux/amd64,linux/arm64 \
   --build-arg VERSION=v0.1.0 -t <registry>/exon:v0.1.0 --push .
 
 # Install CRDs, RBAC, GatewayClass "exon", Deployment (2 replicas), Service, PDB
-cd config/deploy && kustomize edit set image ghcr.io/mordor-forge/exon=<registry>/exon:v0.1.0
+(cd config/deploy && kustomize edit set image ghcr.io/mordor-forge/exon=<registry>/exon:v0.1.0)
 kubectl apply -k config/deploy
 ```
 
@@ -203,7 +203,7 @@ With `debugHeaders: true`, responses carry `X-Exon-Mode`, `X-Exon-Attempts`,
 | `targetRefs[]` | `HTTPRoute` (optionally one rule via `sectionName`), `Service`, or `ExternalBackend`. 1 to 16 entries. |
 | `enabled`, `debugHeaders` | master switch; diagnostic response headers |
 | `idempotency` | `safeMethods`, `idempotencyKeyHeader`, `allowNonStandardIdempotentMethods`, `maxRetryBodyBytes` |
-| `classifier` | `errorStatusCodes`, `grpcErrorCodes`, `retryTransportErrors`, `jsonRPCErrorAsErr` (counts a `{"error": ...}` JSON-RPC envelope as an error) |
+| `classifier` | `errorStatusCodes`, `grpcErrorCodes`, `retryTransportErrors`, `jsonRPCErrorAsErr` (counts a `{"error": ...}` JSON-RPC envelope as an error; only with `streaming.mode: Buffered`, since the body must be read before the response is committed) |
 | `streaming` | `mode: TTFB` or `Buffered`, `maxResponseBufferBytes` |
 | `cancellation` | `defaultLeakPrior` (fraction of aborted work that keeps running upstream), `excludePreviousEndpoint`, `telemetry` |
 | `cancellation.telemetry` | `mode: SelfEstimated` or `MetricsAPI`. MetricsAPI takes `queryURL`, `query`, `authSecretRef`, `rhoIsEffective` and `pollInterval`, and works with any Prometheus-compatible `/api/v1/query` endpoint. |

@@ -1,5 +1,5 @@
-# Only Go sources are needed; the final image contains just the binaries.
-# testdata/ stays in the context in case exonctl embeds golden vectors.
+# Only Go sources are needed; the final image contains just /exon.
+# Nothing embeds testdata/, so it stays out of the context.
 .git
 .github
 bin/
@@ -7,4 +7,5 @@ dist/
 docs/
 examples/
 config/
+testdata/
 **/*_test.go

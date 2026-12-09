@@ -6,7 +6,7 @@ exposed to your Tailscale network through the Tailscale Kubernetes operator.
 ```
 mesh client --HTTPS--> Tailscale Ingress --HTTP/2--> exon (Gateway + HTTPRoute + ExonPolicy)
                                                       |-- llm-chat     -> ExternalBackend llm-inference-pool (TTFB, leak 0.05)
-                                                      |-- mcp-read     -> ExternalBackend mcp-upstream-search (idempotent reads)
+                                                      |-- mcp-read     -> ExternalBackend mcp-upstream-search (idempotent reads, Buffered)
                                                       `-- internal-rpc -> Service sample-rpc-svc:8080 (no policy, single attempt)
 ```
 
@@ -23,8 +23,12 @@ retried.
 4. Optional upstream auth: create the `llm-api-token` Secret out of band
    (SealedSecrets, External Secrets, SOPS; `secret.example.yaml` shows its
    shape) and uncomment `authHeaders`.
-5. Scraping: uncomment `vmservicescrape.yaml` (VictoriaMetrics operator) or
-   `servicemonitor.yaml` (Prometheus operator) from `../observability/`.
+5. Scraping: copy `vmservicescrape.yaml` (VictoriaMetrics operator) or
+   `servicemonitor.yaml` (Prometheus operator) from `../observability/` into
+   this directory and uncomment its entry in `kustomization.yaml`. Kustomize's
+   default `LoadRestrictionsRootOnly` refuses files outside the overlay, so
+   do not reference `../observability/` directly (or build with
+   `kustomize build --load-restrictor LoadRestrictionsNone`).
 6. `kubectl apply -k examples/k3s-tailscale-mcp-llm`
 
 ## Inspect live governors

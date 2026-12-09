@@ -34,7 +34,8 @@ spec:
     tMax: 60s
 ---
 # MCP tool reads: idempotent GETs (or requests carrying Idempotency-Key)
-# are restartable; JSON-RPC error envelopes count as errors.
+# are restartable; JSON-RPC error envelopes count as errors. That check reads
+# the response body, so it needs Buffered streaming (tool replies are small).
 apiVersion: exon.mordor-forge.io/v1alpha1
 kind: ExonPolicy
 metadata:
@@ -53,7 +54,8 @@ spec:
     jsonRPCErrorAsErr: true
     errorStatusCodes: [429, 500, 502, 503, 504]
   streaming:
-    mode: TTFB
+    mode: Buffered
+    maxResponseBufferBytes: 1048576
   cancellation:
     defaultLeakPrior: 0.15
     telemetry:

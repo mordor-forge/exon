@@ -9,7 +9,9 @@ resources:
   - httproutes.yaml
   - exon-policies.yaml
   - tailscale-ingress.yaml
-  # Scraping: pick one (copy the file next to this overlay or reference it
-  # from your own kustomization):
-  # - ../observability/vmservicescrape.yaml
-  # - ../observability/servicemonitor.yaml
+  # Scraping: copy one of ../observability/{vmservicescrape,servicemonitor}.yaml
+  # next to this file and list it here. Kustomize's default load restrictor
+  # (LoadRestrictionsRootOnly) rejects files outside this directory, so a
+  # ../observability/... entry fails to build.
+  # - vmservicescrape.yaml
+  # - servicemonitor.yaml
