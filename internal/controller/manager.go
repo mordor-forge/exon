@@ -118,8 +118,10 @@ func RunWithConfig(ctx context.Context, cfg *rest.Config, opts Options) error {
 	if err := rec.SetupWithManager(mgr, elected); err != nil {
 		return fmt.Errorf("setup reconciler: %w", err)
 	}
+	// Cached reads (the reconciler already watches ExonPolicies), scoped to
+	// the watched namespace.
 	syncer := &StatusSyncer{
-		Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Table: rt.Table,
+		Client: mgr.GetClient(), Namespace: opts.WatchNamespace, Table: rt.Table,
 		Interval: opts.StatusSyncInterval, Log: log,
 	}
 	if err := mgr.Add(syncer); err != nil {

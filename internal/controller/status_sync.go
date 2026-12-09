@@ -24,13 +24,19 @@ const DefaultStatusSyncInterval = 10 * time.Second
 // live governor handles: every Interval, or within Tick of any mode
 // transition. It never runs per request and flushes once on shutdown.
 type StatusSyncer struct {
-	Client   client.Client // status writes
-	Reader   client.Reader // policy reads (defaults to Client)
-	Table    *router.Table
-	Interval time.Duration
-	Tick     time.Duration
-	Now      func() time.Time
-	Log      *slog.Logger
+	Client client.Client // status writes
+	// Reader serves policy reads. It defaults to Client, which in the
+	// manager is the informer-backed cache: the syncer ticks every second
+	// and must not LIST the API server on each tick.
+	Reader client.Reader
+	// Namespace restricts the syncer to one namespace (--watch-namespace),
+	// so it never lists (or clears status in) namespaces it does not own.
+	Namespace string
+	Table     *router.Table
+	Interval  time.Duration
+	Tick      time.Duration
+	Now       func() time.Time
+	Log       *slog.Logger
 
 	lastWrite map[string]time.Time
 	lastModes map[string]string
@@ -128,14 +134,21 @@ func (s *StatusSyncer) SyncOnce(ctx context.Context, force bool) error {
 	if reader == nil {
 		reader = s.Client
 	}
+	var opts []client.ListOption
+	if s.Namespace != "" {
+		opts = append(opts, client.InNamespace(s.Namespace))
+	}
 	var list v1alpha1.ExonPolicyList
-	if err := reader.List(ctx, &list); err != nil {
+	if err := reader.List(ctx, &list, opts...); err != nil {
 		return err
 	}
 	var errs []error
 	seen := map[string]bool{}
 	for i := range list.Items {
 		p := &list.Items[i]
+		if s.Namespace != "" && p.Namespace != s.Namespace {
+			continue
+		}
 		name := p.Namespace + "/" + p.Name
 		seen[name] = true
 		govs := byPolicy[name]

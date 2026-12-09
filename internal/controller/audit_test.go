@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -13,6 +14,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
@@ -179,6 +181,50 @@ func TestReconcileExternalBackendInvalidCAKeepsLKG(t *testing.T) {
 	requireCond(t, "invalid CA", got.Status.Conditions, condResolvedRefs, metav1.ConditionFalse, reasonInvalidSecretRef)
 	if eps := h.rule("ai/ext/0").Picker.Endpoints(); len(eps) != 1 || string(eps[0].Pool.Transport.CAPEM) != string(caPEM) {
 		t.Fatal("last-known-good pool with the valid CA not preserved")
+	}
+}
+
+type recordingReader struct {
+	client.Reader
+	listOpts [][]client.ListOption
+}
+
+func (r *recordingReader) List(ctx context.Context, l client.ObjectList, opts ...client.ListOption) error {
+	r.listOpts = append(r.listOpts, opts)
+	return r.Reader.List(ctx, l, opts...)
+}
+
+// Item 11: with --watch-namespace the syncer lists only that namespace and
+// never clears status.governors of policies elsewhere.
+func TestStatusSyncerRespectsWatchNamespace(t *testing.T) {
+	foreign := policy("other", "theirs", t0, routeTarget("x", ""))
+	foreign.Status.Governors = []v1alpha1.GovernorStatus{{RouteKey: "other/x/0", Mode: "SUPERCRIT"}}
+	h := newHarness(t, gatewayClass(), gateway(),
+		httpRoute("ai", "chat", "chat.example.internal", t0, ruleSpec{backend: svcRef("", "llm", 80)}),
+		service("ai", "llm"), endpointSlice("ai", "llm", "10.0.0.1"),
+		policy("ai", "governed", t0, routeTarget("chat", "")), foreign)
+	h.reconcile()
+	rr := &recordingReader{Reader: h.c}
+	s := &StatusSyncer{Client: h.c, Reader: rr, Namespace: "ai", Table: h.table, Now: func() time.Time { return t0 }}
+	if err := s.SyncOnce(h.ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(rr.listOpts) != 1 {
+		t.Fatalf("lists %d", len(rr.listOpts))
+	}
+	lo := (&client.ListOptions{})
+	lo.ApplyOptions(rr.listOpts[0])
+	if lo.Namespace != "ai" {
+		t.Fatalf("syncer listed namespace %q, want ai", lo.Namespace)
+	}
+	var p v1alpha1.ExonPolicy
+	h.get(&p, "ai", "governed")
+	if len(p.Status.Governors) != 1 {
+		t.Fatalf("watched policy governors %+v", p.Status.Governors)
+	}
+	h.get(&p, "other", "theirs")
+	if len(p.Status.Governors) != 1 || p.Status.Governors[0].RouteKey != "other/x/0" {
+		t.Fatalf("unwatched policy status cleared: %+v", p.Status.Governors)
 	}
 }
 
