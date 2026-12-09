@@ -3,3 +3,5 @@ kind: Kustomization
 resources:
   - exon.mordor-forge.io_exonpolicies.yaml
   - exon.mordor-forge.io_externalbackends.yaml
+  - exon.mordor-forge.io_authpolicies.yaml
+  - exon.mordor-forge.io_aiguardpolicies.yaml

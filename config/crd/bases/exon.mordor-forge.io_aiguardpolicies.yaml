@@ -1,0 +1,379 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: aiguardpolicies.exon.mordor-forge.io
+spec:
+  group: exon.mordor-forge.io
+  names:
+    categories:
+    - gateway-api
+    kind: AIGuardPolicy
+    listKind: AIGuardPolicyList
+    plural: aiguardpolicies
+    shortNames:
+    - aigpol
+    - aig
+    singular: aiguardpolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.targetRefs[0].name
+      name: TARGET
+      type: string
+    - jsonPath: .spec.concurrency.maxInFlight
+      name: MAX_INFLIGHT
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Programmed")].status
+      name: PROGRAMMED
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          AIGuardPolicy attaches AI/MCP admission guards to HTTPRoutes, Services or
+          ExternalBackends.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              AIGuardPolicySpec guards AI and MCP traffic: body caps, bounded
+              concurrency with a FIFO queue, LLM request policy and on-demand backends.
+            properties:
+              concurrency:
+                description: Concurrency bounds in-flight requests and queue depth.
+                properties:
+                  maxInFlight:
+                    description: |-
+                      MaxInFlight is the maximum number of concurrent requests forwarded
+                      upstream for the target.
+                    format: int32
+                    maximum: 100000
+                    minimum: 1
+                    type: integer
+                  maxQueueDepth:
+                    default: 0
+                    description: |-
+                      MaxQueueDepth is the maximum number of requests waiting for a slot
+                      (0 rejects immediately when full).
+                    format: int32
+                    maximum: 100000
+                    minimum: 0
+                    type: integer
+                  queueTimeout:
+                    description: QueueTimeout bounds the wait for a slot (default
+                      10s).
+                    maxLength: 32
+                    pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m))+$
+                    type: string
+                  retryAfterSeconds:
+                    description: RetryAfterSeconds is sent on 429 responses (default
+                      5).
+                    format: int32
+                    maximum: 3600
+                    minimum: 1
+                    type: integer
+                required:
+                - maxInFlight
+                type: object
+              llm:
+                description: LLM enforces model, token and effort policy.
+                properties:
+                  action:
+                    description: |-
+                      Action rejects (403) or rewrites (Clamp) out-of-policy token and
+                      effort values. Disallowed models are always rejected.
+                    enum:
+                    - Reject
+                    - Clamp
+                    type: string
+                  allowedModels:
+                    description: |-
+                      AllowedModels restricts the JSON model field (exact, or a trailing *
+                      prefix wildcard such as claude-sonnet-*). Empty allows any model.
+                    items:
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                  maxOutputTokens:
+                    description: |-
+                      MaxOutputTokens caps max_tokens, max_completion_tokens and
+                      max_output_tokens.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxReasoningEffort:
+                    description: |-
+                      MaxReasoningEffort caps reasoning_effort, reasoning.effort and
+                      output_config.effort (minimal < low < medium < high < xhigh < max).
+                    enum:
+                    - minimal
+                    - low
+                    - medium
+                    - high
+                    - xhigh
+                    - max
+                    type: string
+                  requireModel:
+                    description: |-
+                      RequireModel rejects JSON requests without a model (400). Defaults to
+                      true when AllowedModels is non-empty.
+                    type: boolean
+                type: object
+              maxRequestBodyBytes:
+                description: |-
+                  MaxRequestBodyBytes is a hard admission cap on request bodies (413).
+                  0 means unlimited unless llm is set, which defaults it to 1 MiB.
+                format: int64
+                maximum: 1073741824
+                minimum: 0
+                type: integer
+              onDemand:
+                description: OnDemand configures cold-backend semantics.
+                properties:
+                  enabled:
+                    description: Enabled activates cold-backend responses on connection
+                      refused.
+                    type: boolean
+                  message:
+                    description: Message is included in the 503 JSON error envelope.
+                    maxLength: 256
+                    type: string
+                  retryAfterSeconds:
+                    description: RetryAfterSeconds is sent on cold 503 responses (default
+                      30).
+                    format: int32
+                    maximum: 3600
+                    minimum: 1
+                    type: integer
+                required:
+                - enabled
+                type: object
+              targetRefs:
+                description: |-
+                  TargetRefs attach this policy to HTTPRoutes (or rules), Services or
+                  ExternalBackends.
+                items:
+                  description: |-
+                    PolicyTargetReference identifies the object an ExonPolicy attaches to
+                    (Gateway API direct policy attachment, same namespace as the policy).
+                  properties:
+                    group:
+                      description: |-
+                        Group of the target: gateway.networking.k8s.io (HTTPRoute), "" (Service)
+                        or exon.mordor-forge.io (ExternalBackend).
+                      maxLength: 253
+                      type: string
+                    kind:
+                      description: Kind of the target.
+                      enum:
+                      - HTTPRoute
+                      - Service
+                      - ExternalBackend
+                      type: string
+                    name:
+                      description: Name of the target.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    sectionName:
+                      description: SectionName optionally selects a named HTTPRoute
+                        rule.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  type: object
+                  x-kubernetes-validations:
+                  - message: 'group must match kind: HTTPRoute=gateway.networking.k8s.io,
+                      Service="", ExternalBackend=exon.mordor-forge.io'
+                    rule: (self.kind == 'HTTPRoute' && has(self.group) && self.group
+                      == 'gateway.networking.k8s.io') || (self.kind == 'Service' &&
+                      (!has(self.group) || size(self.group) == 0)) || (self.kind ==
+                      'ExternalBackend' && has(self.group) && self.group == 'exon.mordor-forge.io')
+                  - message: sectionName is only valid for HTTPRoute targets
+                    rule: '!has(self.sectionName) || self.kind == ''HTTPRoute'''
+                maxItems: 16
+                minItems: 1
+                type: array
+              tenants:
+                description: Tenants are per-tenant overrides.
+                items:
+                  description: |-
+                    TenantGuardOverride overrides limits for one canonical tenant resolved by
+                    AuthPolicy.
+                  properties:
+                    llm:
+                      description: LLM fields that are set replace the base LLM fields.
+                      properties:
+                        action:
+                          description: |-
+                            Action rejects (403) or rewrites (Clamp) out-of-policy token and
+                            effort values. Disallowed models are always rejected.
+                          enum:
+                          - Reject
+                          - Clamp
+                          type: string
+                        allowedModels:
+                          description: |-
+                            AllowedModels restricts the JSON model field (exact, or a trailing *
+                            prefix wildcard such as claude-sonnet-*). Empty allows any model.
+                          items:
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                        maxOutputTokens:
+                          description: |-
+                            MaxOutputTokens caps max_tokens, max_completion_tokens and
+                            max_output_tokens.
+                          format: int32
+                          minimum: 1
+                          type: integer
+                        maxReasoningEffort:
+                          description: |-
+                            MaxReasoningEffort caps reasoning_effort, reasoning.effort and
+                            output_config.effort (minimal < low < medium < high < xhigh < max).
+                          enum:
+                          - minimal
+                          - low
+                          - medium
+                          - high
+                          - xhigh
+                          - max
+                          type: string
+                        requireModel:
+                          description: |-
+                            RequireModel rejects JSON requests without a model (400). Defaults to
+                            true when AllowedModels is non-empty.
+                          type: boolean
+                      type: object
+                    maxInFlight:
+                      description: |-
+                        MaxInFlight caps this tenant's share of the target's concurrency
+                        (in addition to concurrency.maxInFlight).
+                      format: int32
+                      maximum: 100000
+                      minimum: 1
+                      type: integer
+                    maxRequestBodyBytes:
+                      description: MaxRequestBodyBytes overrides the target-level
+                        body cap.
+                      format: int64
+                      maximum: 1073741824
+                      minimum: 0
+                      type: integer
+                    name:
+                      description: Name matches the canonical tenant.
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 64
+                type: array
+            required:
+            - targetRefs
+            type: object
+            x-kubernetes-validations:
+            - message: tenant names must be unique
+              rule: '!has(self.tenants) || self.tenants.all(a, self.tenants.exists_one(b,
+                b.name == a.name))'
+          status:
+            description: AIGuardPolicyStatus reports attachment state.
+            properties:
+              conditions:
+                description: 'Conditions: Accepted, Programmed.'
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
