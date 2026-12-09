@@ -23,48 +23,96 @@ type BackendTransportFactory interface {
 // HTTPTransportFactory builds real HTTP/1.1 + HTTP/2 (TLS or h2c)
 // transports and caches them by transport configuration, so connection
 // pools survive router reloads and endpoint churn.
+//
+// The per-request lookup is a lock-free sync.Map hit keyed by the
+// (immutable) *BackendPool; the configuration hash and the mutex are only
+// paid the first time a pool is seen. Prune drops entries for pools that
+// are no longer routable and closes transports nothing references.
 type HTTPTransportFactory struct {
+	byPool sync.Map // *router.BackendPool -> *pooledTransport
+
 	mu    sync.Mutex
-	cache map[string]*http.Transport
+	byKey map[string]*http.Transport
+}
+
+type pooledTransport struct {
+	key string
+	t   *http.Transport
 }
 
 // NewHTTPTransportFactory creates an empty factory.
 func NewHTTPTransportFactory() *HTTPTransportFactory {
-	return &HTTPTransportFactory{cache: map[string]*http.Transport{}}
+	return &HTTPTransportFactory{byKey: map[string]*http.Transport{}}
 }
 
 func transportKey(tc router.TransportConfig) string {
 	h := sha256.New()
-	h.Write([]byte(strconv.FormatBool(tc.EnableH2C)))
-	h.Write([]byte(strconv.Itoa(tc.MaxIdleConnsPerHost)))
-	h.Write([]byte(tc.DialTimeout.String()))
-	h.Write([]byte(strconv.FormatBool(tc.InsecureSkipVerify)))
-	h.Write([]byte(tc.ServerName))
+	// Length-delimited fields so distinct configurations never collide.
+	for _, f := range []string{strconv.FormatBool(tc.EnableH2C), strconv.Itoa(tc.MaxIdleConnsPerHost),
+		tc.DialTimeout.String(), strconv.FormatBool(tc.InsecureSkipVerify), tc.ServerName} {
+		h.Write([]byte(strconv.Itoa(len(f)) + ":" + f + ";"))
+	}
 	h.Write(tc.CAPEM)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Transport implements BackendTransportFactory.
 func (f *HTTPTransportFactory) Transport(pool *router.BackendPool) (http.RoundTripper, error) {
+	if v, ok := f.byPool.Load(pool); ok {
+		return v.(*pooledTransport).t, nil
+	}
 	key := transportKey(pool.Transport)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if t, ok := f.cache[key]; ok {
-		return t, nil
+	t, ok := f.byKey[key]
+	if !ok {
+		var err error
+		if t, err = NewUpstreamTransport(pool.Transport); err != nil {
+			return nil, err
+		}
+		f.byKey[key] = t
 	}
-	t, err := NewUpstreamTransport(pool.Transport)
-	if err != nil {
-		return nil, err
-	}
-	f.cache[key] = t
+	f.byPool.Store(pool, &pooledTransport{key: key, t: t})
 	return t, nil
+}
+
+// Prune forgets pools that live no longer routes to and closes the idle
+// connections of transports no live pool uses. In-flight requests on a
+// pruned transport complete normally; a stale pool seen again is simply
+// re-resolved.
+func (f *HTTPTransportFactory) Prune(live *router.CompiledRouter) {
+	pools := map[*router.BackendPool]struct{}{}
+	if live != nil {
+		for _, r := range live.Rules() {
+			for _, ep := range r.Picker.Endpoints() {
+				pools[ep.Pool] = struct{}{}
+			}
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	keys := map[string]struct{}{}
+	f.byPool.Range(func(k, v any) bool {
+		if _, ok := pools[k.(*router.BackendPool)]; ok {
+			keys[v.(*pooledTransport).key] = struct{}{}
+		} else {
+			f.byPool.Delete(k)
+		}
+		return true
+	})
+	for k, t := range f.byKey {
+		if _, ok := keys[k]; !ok {
+			t.CloseIdleConnections()
+			delete(f.byKey, k)
+		}
+	}
 }
 
 // CloseIdle closes idle upstream connections of every cached transport.
 func (f *HTTPTransportFactory) CloseIdle() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, t := range f.cache {
+	for _, t := range f.byKey {
 		t.CloseIdleConnections()
 	}
 }
@@ -100,6 +148,10 @@ func NewUpstreamTransport(tc router.TransportConfig) (*http.Transport, error) {
 		TLSHandshakeTimeout:   dialTimeout + 3*time.Second,
 		ExpectContinueTimeout: time.Second,
 		TLSClientConfig:       tlsCfg,
+		// Never add Accept-Encoding and transparently gunzip: that would
+		// buffer SSE/LLM streams behind a decompressor and break byte
+		// ranges. Clients negotiate compression end to end.
+		DisableCompression: true,
 	}
 	var protos http.Protocols
 	protos.SetHTTP1(true)

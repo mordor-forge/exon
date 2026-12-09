@@ -88,6 +88,7 @@ func (rt *Runtime) Apply(ir *router.SnapshotIR) (*router.CompiledRouter, error) 
 	rt.Metrics.RouterReload(err == nil)
 	if err == nil {
 		rt.Telemetry.Sync(proxy.TelemetryConfigs(c))
+		rt.Transports.Prune(c)
 	}
 	return c, err
 }
