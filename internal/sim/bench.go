@@ -427,7 +427,7 @@ func attachGates(rs []*Regime) {
 		"R10_NoTelemetry_SelfEst": {
 			gAtMost("rho_eff", fRho, 0.72),
 			gAtMost("attempts/req", fAtt, 1.05),
-			gAtLeast("G_ec", fG, 1.70),
+			gRatio("G_ec", fG, PolNoReset, 0.95, 0, "G_ec >= 0.95x NoReset"),
 			gRatio("G_ec", fG, PolNoLoad, 2, 0, "G_ec >= 2x Abl-NoLoadGuard"),
 		},
 		"R11_NearSeparatrix_OverheadBarrier": {

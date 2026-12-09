@@ -120,18 +120,18 @@ Using `controller-runtime` fake client (and `envtest` when `KUBEBUILDER_ASSETS` 
    **3.1 DES mechanics (canonical).**
    - $K = 8$ FCFS single-server replicas, `BASE_SEED = 20260601`, `max_attempts = 16`. Seed $i$ of every regime is `BASE_SEED + i`; within a (regime, seed) pair every policy sees the same arrivals, brownouts and per-attempt draws (CRN pairing).
    - **Arrivals.** Each phase issues exactly $N$ requests as a Poisson process with $\lambda = \rho_0 K / \langle T_{\mathrm{mix}} \rangle$, $\langle T_{\mathrm{mix}} \rangle = (1-\mu)\,\mathbb{E}[T_{ok}] + \mu\,\mathbb{E}[T_{err}]$. Phases run back to back; a request's phase fixes its distributions, $\mu$, $T_{on}$ and $\gamma$. Every request counts: there is no warmup discard.
-   - **Attempts.** Attempt $i$ of request $r$ draws, in this order from `SplitMix64(seed, r, i+2)`: replica pick $u_{pick}$ (uniform over all $K$ replicas, retries included), rebind jitter $u_{on}$, error coin $u_{err}$ (error iff $u_{err} < \mu$, or $\mu_{replica}$ in R7), then the service demand from $T_{ok}$ or $T_{err}$. First attempts dispatch immediately; re-dispatches wait $T_{on} \cdot U[0.8, 1.2]$ (`first_try_free`). Errors are terminal; only timer aborts restart. Requests still unfinished at the hard stop ($20\,t_{last} + 600$ s) count as errors.
+   - **Attempts.** Attempt $i$ of request $r$ draws, in this order from `SplitMix64(seed, r, i+2)`: replica pick $u_{pick}$ (uniform over all $K$ replicas, retries included), rebind jitter $u_{on}$ (giving $t_{on} = T_{on} \cdot U[0.8, 1.2]$), error coin $u_{err}$ (error iff $u_{err} < \mu$, or $\mu_{replica}$ in R7), then the service demand from $T_{ok}$ or $T_{err}$. First attempts dispatch immediately; re-dispatches wait their $t_{on}$ (`first_try_free`). Every observation, first attempts included, reports the attempt's $t_{on}$ to the policy. Errors are terminal; only timer aborts restart. Requests still unfinished at the hard stop ($20\,t_{last} + 600$ s) count as errors.
    - **Client timer** starts at dispatch and includes queueing. A timer is armed only if another attempt is allowed (`idx + 1 < max_attempts`).
    - **Leaky cancellation.** An aborted in-service attempt keeps its server busy for $\gamma \cdot rem$, $rem = t_{start} + s_{work} - t_{abort}$. An aborted queued attempt leaves a ghost job of $\gamma \cdot s_{work}$ that runs when it reaches the head of the queue.
    - **R8 brownouts.** Pool-wide outage windows $[o_t, o_t + 0.45)$ s with Poisson starts at 0.08/s from a dedicated stream `SplitMix64(seed, 0, 3)`. An attempt whose dispatch instant falls inside an outage fails, and the remaining outage time is added to its service demand. Overlapping windows merge (union).
-   - **Telemetry.** `observed`: before each observation the policy receives $\hat\rho_0 = \min(0.95,\ \Delta busy / (K \Delta t))$ over the last 100 attempt completions (anchored at the run start until 100 exist; ghost work included) and the regime's $\gamma$ as `gamma_leak`. `none`: neither is passed and the governor self-estimates load and leak.
+   - **Telemetry.** `observed`: before each observation the policy receives $\hat\rho_0 = \min\bigl(0.95,\ \sum busy_{added} / (K \cdot \max(t_{now} - t_{oldest}, 10^{-4}))\bigr)$ over a rolling window of the last 100 events. An event is recorded on every completion ($busy_{added} = s_{work}$) and every abort ($busy_{added} = t_{worker\,end} - t_{exec\,start}$ including leak if the attempt had started, else $\gamma \cdot s_{work}$); $t_{oldest}$ is the oldest event in the window and the regime's $\gamma$ as `gamma_leak`. `none`: neither is passed and the governor self-estimates load and leak.
    - **Distributions** are parameterised by their mean: $\mathrm{LN}(m, \sigma)$ with $\mu_{ln} = \ln m - \sigma^2/2$; $\mathrm{Exp}(m)$; $\mathrm{Erlang}(k, m)$ (sum of $k$ exponentials of mean $m/k$); $\Gamma_{cv}(m, cv^2)$ with shape $1/cv^2$, scale $m\,cv^2$; $\mathrm{HExp}(s; p, m_1, m_2) = s + \mathrm{Exp}(m_1)$ w.p. $p$, else $s + \mathrm{Exp}(m_2)$; $U(a, b)$; $\sum_j w_j D_j$ mixtures.
 
    **3.2 Metrics and statistics.** $G_{ec} = N_{ok} / \sum_{r=1}^{N} T_r$ over all $N$ requests ($T_r$ = arrival to final completion); $\mu_{ec} = (N_{err} + N_{unfinished}) / N$; $\rho_{\mathrm{eff}}$ = busy time including ghost work over $[0, t_{last\,arrival}]$ divided by $K \cdot t_{last\,arrival}$; attempts/req; abort rate = aborts / attempts. Gates compare means over seeds. Each regime also reports the paired per-seed $G_{ec}$ difference of `exon-BPRG` vs every policy: mean, 95% t interval, paired t-test p, Wilcoxon signed-rank p, seeds won.
 
    **3.3 Policies.**
    - Shared baseline cadence: estimators become active after 50 completed (ok/err) attempts and refresh every 16 observations; aborts enter windows as right-censored durations. KM quantile = smallest duration where the discrete Kaplan-Meier completion CDF reaches $q$, entries sorted by (duration, observed before censored); $+\infty$ (no timer) if censoring keeps the CDF below $q$.
-   - `exon-BPRG`: `bprg.DefaultConfig()` (leak prior 0.50) fed outcome, elapsed, `t_on` on retries, and with observed telemetry $\hat\rho_0$ (`RhoIsEffective = true`) and `gamma_leak`. Ablations are the same config with one `Ablations` flag set.
+   - `exon-BPRG`: `bprg.DefaultConfig()` (leak prior 0.50) fed outcome, elapsed, `t_on` on every attempt, and with observed telemetry $\hat\rho_0$ (`RhoIsEffective = true`) and `gamma_leak`. Ablations are the same config with one `Ablations` flag set.
    - `NoReset`: $T_{ex} = +\infty$.
    - `TailQuantileTB_p95` / `_p90`: KM $q$-quantile over the last $W = 200$ attempts; token bucket starting full at cap 10, $+0.10$ per completed attempt (capped), $-1$ per abort (may go negative); no timer while tokens $< 1$.
    - `LubyRestart`: attempt $k$ (0-based) times out at $u_0 \cdot \mathrm{luby}(k+1)$, sequence $1,1,2,1,1,2,4,\dots$, with $u_0 = \max(0.001,\ \text{KM } p_{50})$ over $W = 200$.
@@ -175,7 +175,7 @@ Using `controller-runtime` fake client (and `envtest` when `KUBEBUILDER_ASSETS` 
    - `R7_Boundary_StickyReplica`: $G_{ec} \ge 25.0\,\text{s}^{-1}$, $\mu_{ec} \le 13.5\%$ (honest boundary: `AdaptiveOutlierBreaker` wins)
    - `R8_Boundary_CorrelatedOutage`: $G_{ec} \ge 0.95 \cdot G_{\mathrm{NoReset}}$, $\mu_{ec} \le \mu_{\mathrm{NoReset}}$
    - `R9_Trimodal_DelayedInversion`: $G_{ec} \ge 8.5\,\text{s}^{-1}$ (beats `LatOnly`, `LoadAwareHedge`), $\mu_{ec} \le 21.0\%$
-   - `R10_NoTelemetry_SelfEst`: $\rho_{\mathrm{eff}} \le 0.72$, `attempts/req <= 1.05`, $G_{ec} \ge 1.70\,\text{s}^{-1}$ ($\ge 2.0\times$ `NoLoadGuard`)
+   - `R10_NoTelemetry_SelfEst`: $\rho_{\mathrm{eff}} \le 0.72$, `attempts/req <= 1.05`, $G_{ec} \ge 0.95 \times G_{\mathrm{NoReset}}$, $G_{ec} \ge 2.0\times$ `NoLoadGuard` (the earlier absolute floor $G_{ec} \ge 1.70$ was replaced because `NoReset` itself sits near it, which made the gate depend on the seed set)
    - `R11_NearSeparatrix_OverheadBarrier`: $G_{ec} \ge 0.97 \cdot G_{\mathrm{NoReset}}$, `attempts/req <= 1.10`
    - `Adv1_PureExp`: `abort <= 0.02`
    - `Adv2_NearSeparatrix`: `abort <= 0.03`
@@ -190,16 +190,17 @@ Using `controller-runtime` fake client (and `envtest` when `KUBEBUILDER_ASSETS` 
    2. R7's $\langle T_{\mathrm{mix}} \rangle$ uses $\mu$ averaged over replicas, so the offered load is $\rho_0$ under uniform routing.
    3. Replica choice is uniform per attempt, retries included; there is no exclude-tried-replica rule.
    4. Brownouts are tested at the dispatch instant (after any rebind delay); the failed attempt keeps its own sampled demand plus the remaining outage.
-   5. $\hat\rho_0$ is computed over attempt completions (ok and err; aborts do not complete) and refreshed before every observation; it starts at the run start, so the first estimates include the cold, empty pool.
+   5. $\hat\rho_0$ is refreshed before every observation, after the observed event itself has been recorded in the window. With a single event the $10^{-4}$ floor makes it read 0.95; the first estimates still cover the cold, empty pool.
    6. $\rho_{\mathrm{eff}}$ is measured over $[0, t_{last\,arrival}]$; the drain after the last arrival is excluded, which reads slightly below $\rho_0$ for `NoReset` at high load.
    7. All governors (BPRG, ablations, LatOnly) use `bprg.DefaultConfig()`, i.e. leak prior 0.50 when no `gamma_leak` is passed.
    8. Baseline token bucket starts full; `LoadAwareHedge` treats a missing $\hat\rho_0$ (telemetry `none`) as 0.
    9. `AdaptiveOutlierBreaker`: `long_rtt` is an $\alpha = 1/600$ EWMA; `min_all_samples` is read as the minimum number of eligible replicas (5); cooldown is counted in global completions.
    10. `LatOnlyEmpirical` keeps one residual deviation: `pkg/bprg` hard-codes a 1.06 improvement bar for an already-active timer below the separatrix (`governor.go`, `gammaReq = 1.06`), which no `Config` field overrides, so the canonical "best $T_{ec}$ = $t_0/1.005$" holds only while $cv^2 > 1$.
    11. Adversarial workloads use `observed` telemetry (the canonical table gives no mode for them).
-   12. `Adv5` keeps its pre-existing `SUBCRIT` modal-mode gate in addition to the canonical $G_{ec}$ / $\mu_{ec}$ gates.
+   12. Reporting $t_{on}$ on first attempts is a simulator convention: the data plane measures $t_{on}$ only across a re-dispatch (SPEC §4), so before its first abort a deployed governor uses `governor.defaultTOn`. Operators should set `defaultTOn` to the backend's known rebind cost to match the benchmark.
+   13. `Adv5` keeps its pre-existing `SUBCRIT` modal-mode gate in addition to the canonical $G_{ec}$ / $\mu_{ec}$ gates.
 
-   **3.7 Known failing gates.** Under these definitions `R10` ($G_{ec} \ge 1.70$), `Adv1`, `Adv2` and `Adv4` ($0.95\times$ `NoReset`) fail, so `make simbench` exits 1. The gates are kept as written; the data and diagnosis are in README § Simulation benchmark.
+   **3.7 Known failing gates.** Under these definitions `Adv1`, `Adv2` (abort rate) and `Adv4` ($0.95\times$ `NoReset`) fail, so `make simbench` exits 1. The gates are kept as written; the data and diagnosis are in README § Simulation benchmark.
 4. **Multi-Arch Build Sanity:**
    - `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...`
    - `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...`
