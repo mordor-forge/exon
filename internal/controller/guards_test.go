@@ -6,6 +6,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/mordor-forge/exon/api/v1alpha1"
 	"github.com/mordor-forge/exon/internal/router"
@@ -159,6 +160,7 @@ func TestReconcileAIGuardPolicy(t *testing.T) {
 		guardPolicy("ai", "rule", t0, 2, routeTarget("chat", "fast")),
 		guardPolicy("ai", "dup", t0.Add(time.Hour), 3, routeTarget("chat", "fast")),
 		broken,
+		authPolicy("ai", "bad-auth", t0, "aud-bad", authTarget(router.KindHTTPRoute, "bad", "")),
 	)
 	h.reconcile()
 	for key, want := range map[string]int{"ai/chat/fast": 2, "ai/chat/slow": 10, "ai/other/0": 10} {
@@ -170,9 +172,36 @@ func TestReconcileAIGuardPolicy(t *testing.T) {
 	requireCond(t, "rule", h.guardConds("ai", "rule"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
 	requireCond(t, "dup", h.guardConds("ai", "dup"), condAccepted, metav1.ConditionFalse, reasonConflicted)
 	requireCond(t, "broken", h.guardConds("ai", "broken"), condAccepted, metav1.ConditionFalse, reasonInvalid)
-	if got := authAud(t, h.rule("ai/bad/0")); got != "fail-closed" {
-		t.Fatalf("invalid AIGuardPolicy did not fail closed: %q", got)
+	// The invalid guard fails closed in the guard; the rule's valid
+	// AuthPolicy (metadata, JWKS cache, auth metrics) is left alone.
+	bad := h.rule("ai/bad/0")
+	if bad.Guard == nil || bad.Guard.Config().FailClosed == "" {
+		t.Fatalf("invalid AIGuardPolicy did not fail closed: %+v", bad.Guard)
 	}
+	if got := authAud(t, bad); got != "aud-bad" {
+		t.Fatalf("invalid AIGuardPolicy clobbered the AuthPolicy: %q", got)
+	}
+	if bad.Auth.MetadataPath() == "" {
+		t.Fatal("RFC 9728 metadata lost")
+	}
+}
+
+// A TrustedHeaders-only AuthPolicy never fetches JWKS, so an unresolvable
+// jwt.tls.caSecretRef left in its spec must not fail its routes closed.
+func TestReconcileTrustedHeadersIgnoresJWTCA(t *testing.T) {
+	p := authPolicy("ai", "sso", t0, "aud", authTarget(router.KindHTTPRoute, "a", ""))
+	p.Spec.Mode = "TrustedHeaders"
+	p.Spec.TrustedHeaders = &v1alpha1.TrustedHeadersAuthSpec{TrustedProxyCIDRs: []string{"192.0.2.0/24"}, UserHeader: "X-Forwarded-User"}
+	p.Spec.JWT.TLS = &v1alpha1.ExternalBackendTLS{CASecretRef: &v1alpha1.SecretKeySelector{Name: "never-created"}}
+	h := newHarness(t, gatewayClass(), gateway(), service("ai", "llm"), endpointSlice("ai", "llm", "10.0.0.1"),
+		httpRoute("ai", "a", "a.example.internal", t0, ruleSpec{backend: svcRef("", "llm", 80)}), p)
+	h.reconcile()
+	r := h.rule("ai/a/0")
+	if r.Auth == nil || r.Auth.Config().FailClosed != "" {
+		t.Fatalf("TrustedHeaders policy failed closed over an unused JWT CA: %+v", r.Auth)
+	}
+	requireCond(t, "sso", h.authConds("ai", "sso"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+	requireCond(t, "sso", h.authConds("ai", "sso"), condResolvedRefs, metav1.ConditionTrue, reasonResolvedRefs)
 }
 
 // Status writes for the new kinds are idempotent.
@@ -191,4 +220,58 @@ func TestReconcileGuardStatusIdempotent(t *testing.T) {
 		t.Fatal("unchanged AuthPolicy status was re-patched")
 	}
 	requireCond(t, "guard", h.guardConds("ai", "guard"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+}
+
+// --watch-namespace scopes AuthPolicy and AIGuardPolicy like every other
+// namespaced input: policies elsewhere are neither applied nor written.
+func TestReconcileGuardsRespectWatchNamespace(t *testing.T) {
+	gw := gateway()
+	gw.Namespace = "ai"
+	rt := httpRoute("ai", "a", "a.example.internal", t0, ruleSpec{backend: svcRef("", "llm", 80)})
+	rt.Spec.ParentRefs[0].Namespace = ptrTo(gatewayv1.Namespace("ai"))
+	outsideAuth := authPolicy("other", "outside", t0, "aud-outside", authTarget(router.KindHTTPRoute, "a", ""))
+	outsideGuard := guardPolicy("other", "outside", t0, 7, routeTarget("a", ""))
+	h := newHarness(t, gatewayClass(), gw, rt, service("ai", "llm"), endpointSlice("ai", "llm", "10.0.0.1"),
+		authPolicy("ai", "inside", t0, "aud-inside", authTarget(router.KindHTTPRoute, "a", "")),
+		guardPolicy("ai", "inside", t0, 3, routeTarget("a", "")),
+		outsideAuth, outsideGuard)
+	h.rec.WatchNamespace = "ai"
+	h.reconcile()
+	r := h.rule("ai/a/0")
+	if got := authAud(t, r); got != "aud-inside" {
+		t.Fatalf("AuthPolicy %q, want aud-inside", got)
+	}
+	if r.Guard == nil || r.Guard.Config().Concurrency.MaxInFlight != 3 {
+		t.Fatalf("guard %+v", r.Guard)
+	}
+	requireCond(t, "inside", h.authConds("ai", "inside"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+	requireCond(t, "inside", h.guardConds("ai", "inside"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+	if c := h.authConds("other", "outside"); len(c) != 0 {
+		t.Fatalf("AuthPolicy outside the watched namespace got status %+v", c)
+	}
+	if c := h.guardConds("other", "outside"); len(c) != 0 {
+		t.Fatalf("AIGuardPolicy outside the watched namespace got status %+v", c)
+	}
+}
+
+// tenants[].llm.allowedModels: [] reaches the guard as "clear the base
+// allow-list" through the CRD -> internal spec round trip, exactly as in
+// standalone YAML; an unset list inherits.
+func TestReconcileTenantEmptyAllowList(t *testing.T) {
+	gp := guardPolicy("ai", "g", t0, 4, routeTarget("a", ""))
+	gp.Spec.LLM = &v1alpha1.LLMGuardSpec{AllowedModels: []string{"gpt-*"}}
+	gp.Spec.Tenants = []v1alpha1.TenantGuardOverride{
+		{Name: "open", LLM: &v1alpha1.LLMGuardSpec{AllowedModels: []string{}}},
+		{Name: "inherit", LLM: &v1alpha1.LLMGuardSpec{MaxOutputTokens: ptrTo(int32(10))}},
+	}
+	h := newHarness(t, gatewayClass(), gateway(), service("ai", "llm"), endpointSlice("ai", "llm", "10.0.0.1"),
+		httpRoute("ai", "a", "a.example.internal", t0, ruleSpec{backend: svcRef("", "llm", 80)}), gp)
+	h.reconcile()
+	cfg := h.rule("ai/a/0").Guard.Config()
+	if !cfg.For("open").LLM.ModelAllowed("claude-x") {
+		t.Fatal("tenant with allowedModels: [] is still restricted")
+	}
+	if cfg.For("inherit").LLM.ModelAllowed("claude-x") || !cfg.For("inherit").LLM.ModelAllowed("gpt-x") {
+		t.Fatal("tenant without allowedModels must inherit the base allow-list")
+	}
 }

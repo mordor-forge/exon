@@ -123,7 +123,10 @@ func (tr *translation) authPolicies() {
 // authCA resolves spec.jwt.tls.caSecretRef. A missing or malformed Secret
 // keeps the last-known-good bundle; without one the policy fails closed.
 func (tr *translation) authCA(p *v1alpha1.AuthPolicy, name string, ps *authPolicyState, live map[string]bool) ([]byte, error) {
-	if p.Spec.JWT == nil || p.Spec.JWT.TLS == nil || p.Spec.JWT.TLS.CASecretRef == nil {
+	// A TrustedHeaders-only policy never fetches JWKS: an unused CA
+	// reference must not make it fail closed.
+	if p.Spec.Mode == auth.ModeTrustedHeaders.String() ||
+		p.Spec.JWT == nil || p.Spec.JWT.TLS == nil || p.Spec.JWT.TLS.CASecretRef == nil {
 		return nil, nil
 	}
 	ref := p.Spec.JWT.TLS.CASecretRef
@@ -214,8 +217,10 @@ func (tr *translation) attachGates(rr *router.RouteRule, ns, route, section stri
 			rr.Guard = ps.cfg
 		} else {
 			// An attached AIGuardPolicy that cannot be compiled must not
-			// silently drop its body caps, model allowlist or limits.
-			rr.Auth = auth.FailClosedConfig(ps.obj.Namespace+"/"+ps.obj.Name, "AIGuardPolicy is invalid")
+			// silently drop its body caps, model allowlist or limits. It
+			// fails closed in the guard itself, leaving any AuthPolicy (its
+			// RFC 9728 metadata, JWKS cache and metrics) untouched.
+			rr.Guard = aiguard.FailClosedConfig(ps.obj.Namespace+"/"+ps.obj.Name, "AIGuardPolicy is invalid")
 		}
 	}
 }
