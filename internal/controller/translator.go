@@ -746,11 +746,21 @@ func (tr *translation) policyAuth(p *v1alpha1.ExonPolicy, spec *router.PolicySpe
 	return "", nil
 }
 
+// targetExists reports whether t resolves to an existing object; an
+// HTTPRoute target with a sectionName must also name an existing rule.
 func (tr *translation) targetExists(t router.TargetRef) bool {
 	switch t.Kind {
 	case router.KindHTTPRoute:
-		_, ok := tr.routesByNN[nn(t.Namespace, t.Name)]
-		return ok
+		rt, ok := tr.routesByNN[nn(t.Namespace, t.Name)]
+		if !ok || t.SectionName == "" {
+			return ok
+		}
+		for _, r := range rt.Spec.Rules {
+			if r.Name != nil && string(*r.Name) == t.SectionName {
+				return true
+			}
+		}
+		return false
 	case router.KindService:
 		_, ok := tr.services[nn(t.Namespace, t.Name)]
 		return ok
@@ -759,6 +769,15 @@ func (tr *translation) targetExists(t router.TargetRef) bool {
 		return ok
 	}
 	return false
+}
+
+// targetString renders t as Kind/name[/sectionName] for status messages.
+func targetString(t router.TargetRef) string {
+	s := t.Kind + "/" + t.Name
+	if t.SectionName != "" {
+		s += "/" + t.SectionName
+	}
+	return s
 }
 
 func (tr *translation) policyStatus(states []*policyState, conflicted map[int]bool) {
@@ -786,20 +805,23 @@ func (tr *translation) policyStatus(states []*policyState, conflicted map[int]bo
 				refs,
 			}
 		default:
-			exists := false
+			var missing []string
 			for _, t := range ps.targets {
-				if tr.targetExists(t) {
-					exists = true
-					break
+				if !tr.targetExists(t) {
+					missing = append(missing, targetString(t))
 				}
 			}
-			if !exists {
+			if len(missing) == len(ps.targets) {
 				tr.res.Policies[k] = []metav1.Condition{
-					newCond(condAccepted, false, reasonTargetNotFound, "no targetRef resolves to an existing object", gen),
+					newCond(condAccepted, false, reasonTargetNotFound, "no targetRef resolves to an existing object: "+strings.Join(missing, ", "), gen),
 					newCond(condProgrammed, false, reasonTargetNotFound, "", gen),
 					refs,
 				}
 				continue
+			}
+			accMsg := ""
+			if len(missing) > 0 {
+				accMsg = "targetRefs not found (ignored): " + strings.Join(missing, ", ")
 			}
 			bound := len(ps.rules) > 0
 			msg := ""
@@ -809,7 +831,7 @@ func (tr *translation) policyStatus(states []*policyState, conflicted map[int]bo
 				tr.res.PolicyRules[p.Namespace+"/"+p.Name] = ps.rules
 			}
 			tr.res.Policies[k] = []metav1.Condition{
-				newCond(condAccepted, true, reasonAccepted, "", gen),
+				newCond(condAccepted, true, reasonAccepted, accMsg, gen),
 				newCond(condProgrammed, bound, pick(bound, reasonProgrammed, reasonNoAttachedRoutes), msg, gen),
 				refs,
 			}
@@ -879,15 +901,27 @@ func (tr *translation) routes(policies []*policyState, owners map[router.TargetR
 		tr.res.Routes[nn(rt.Namespace, rt.Name)] = statuses
 		if accepted && unsupported == "" {
 			tr.res.IR.Rules = append(tr.res.IR.Rules, rules...)
+			// Gateway API: AttachedRoutes counts only routes whose Accepted
+			// condition is True, once per listener.
+			counted := map[*listenerState]bool{}
+			for _, p := range parents {
+				for _, ls := range p.listeners {
+					if p.accepted && !counted[ls] {
+						counted[ls] = true
+						ls.attached++
+					}
+				}
+			}
 		}
 	}
 }
 
 type parentResult struct {
-	ref      gatewayv1.ParentReference
-	accepted bool
-	reason   string
-	msg      string
+	ref       gatewayv1.ParentReference
+	accepted  bool
+	reason    string
+	msg       string
+	listeners []*listenerState // listeners this parentRef attached to
 }
 
 // protoHosts is the effective hostname set of a route on the listeners of
@@ -940,7 +974,7 @@ func (tr *translation) attach(rt *gatewayv1.HTTPRoute) (parents []parentResult, 
 				continue
 			}
 			res.accepted = true
-			ls.attached++
+			res.listeners = append(res.listeners, ls)
 			if hostSet[ls.proto] == nil {
 				hostSet[ls.proto] = map[string]bool{}
 			}
@@ -1060,6 +1094,15 @@ func unsupportedFeature(rt *gatewayv1.HTTPRoute) string {
 			case gatewayv1.HTTPRouteFilterRequestHeaderModifier, gatewayv1.HTTPRouteFilterResponseHeaderModifier, gatewayv1.HTTPRouteFilterURLRewrite:
 			default:
 				return fmt.Sprintf("rules[%d]: filter %s is not supported", ri, f.Type)
+			}
+			// Gateway API: ReplacePrefixMatch is only compatible with
+			// PathPrefix matches; anything else must set Accepted=False.
+			if u := f.URLRewrite; f.Type == gatewayv1.HTTPRouteFilterURLRewrite && u != nil && u.Path != nil && u.Path.Type == gatewayv1.PrefixMatchHTTPPathModifier {
+				for _, m := range r.Matches {
+					if m.Path != nil && m.Path.Type != nil && *m.Path.Type != gatewayv1.PathMatchPathPrefix {
+						return fmt.Sprintf("rules[%d]: urlRewrite ReplacePrefixMatch requires PathPrefix matches, got %s", ri, *m.Path.Type)
+					}
+				}
 			}
 		}
 		for bi, b := range r.BackendRefs {

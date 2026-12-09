@@ -232,7 +232,10 @@ oldest wins (ties broken by name) and the other is `Conflicted`.
 Conditions:
 
 - `Accepted` and `Programmed`, with reasons `Conflicted`, `Invalid` and
-  `TargetNotFound`.
+  `TargetNotFound`. A target resolves when the object exists and, for an
+  `HTTPRoute` with `sectionName`, the route has a rule of that name.
+  `TargetNotFound` means no target resolves; when only some are missing, the
+  policy is accepted and the `Accepted` message lists the missing ones.
 - `ResolvedRefs`, which is `False` with reason `InvalidSecretRef` when the
   MetricsAPI `authSecretRef` cannot be read. The policy stays programmed,
   and the learned governor is kept:
@@ -494,7 +497,9 @@ API server and never touches your current kube context. When running
     `ReferenceGrant`.
   - Rejected with `Accepted=False, UnsupportedValue`: regex path and header
     matches, query-param matches, other filters (`RequestRedirect`,
-    `RequestMirror`, `ExtensionRef`) and per-backend filters.
+    `RequestMirror`, `ExtensionRef`), per-backend filters, and a `URLRewrite`
+    `ReplacePrefixMatch` in a rule with a non-`PathPrefix` match.
+  - Listener `attachedRoutes` counts only routes with `Accepted=True`.
   - GRPCRoute, TLSRoute and TCPRoute are not watched.
   - Listener ports are informational. Traffic is served on the
     `--http-addr` / `--https-addr` sockets. A route attached to several

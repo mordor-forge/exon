@@ -407,3 +407,60 @@ func TestReconcileCertLKGTransientAndPrune(t *testing.T) {
 		t.Fatal("LKG certificate not pruned after Gateway deletion")
 	}
 }
+
+// Item 20: AttachedRoutes counts only routes with Accepted=True, once per
+// listener, and ReplacePrefixMatch on a non-PathPrefix match is rejected.
+func TestReconcileAttachedRoutesCountsAcceptedOnly(t *testing.T) {
+	good := httpRoute("ai", "good", "good.example.internal", t0, ruleSpec{backend: svcRef("", "llm", 80)})
+	// A second parentRef selecting the same listener must not double count.
+	good.Spec.ParentRefs = append(good.Spec.ParentRefs, gatewayv1.ParentReference{
+		Name: "edge", Namespace: ptrTo(gatewayv1.Namespace("infra")), SectionName: ptrTo(gatewayv1.SectionName("http")),
+	})
+	regex := httpRoute("ai", "regex", "regex.example.internal", t0, ruleSpec{backend: svcRef("", "llm", 80)})
+	regex.Spec.Rules[0].Matches = []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{
+		Type: ptrTo(gatewayv1.PathMatchRegularExpression), Value: ptrTo("/v[0-9]+"),
+	}}}
+	rewrite := httpRoute("ai", "rewrite", "rewrite.example.internal", t0, ruleSpec{backend: svcRef("", "llm", 80)})
+	rewrite.Spec.Rules[0].Matches = []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{
+		Type: ptrTo(gatewayv1.PathMatchExact), Value: ptrTo("/v1/chat"),
+	}}}
+	rewrite.Spec.Rules[0].Filters = []gatewayv1.HTTPRouteFilter{{
+		Type: gatewayv1.HTTPRouteFilterURLRewrite,
+		URLRewrite: &gatewayv1.HTTPURLRewriteFilter{Path: &gatewayv1.HTTPPathModifier{
+			Type: gatewayv1.PrefixMatchHTTPPathModifier, ReplacePrefixMatch: ptrTo("/v2"),
+		}},
+	}}
+	h := newHarness(t, gatewayClass(), gateway(), good, regex, rewrite,
+		service("ai", "llm"), endpointSlice("ai", "llm", "10.0.0.1"))
+	h.reconcile()
+	requireCond(t, "regex", h.routeConds("ai", "regex"), condAccepted, metav1.ConditionFalse, reasonUnsupportedValue)
+	requireCond(t, "rewrite", h.routeConds("ai", "rewrite"), condAccepted, metav1.ConditionFalse, reasonUnsupportedValue)
+	if h.table.Load().RuleByKey("ai/rewrite/0") != nil {
+		t.Fatal("ReplacePrefixMatch on an Exact match was compiled")
+	}
+	var g gatewayv1.Gateway
+	h.get(&g, "infra", "edge")
+	if n := g.Status.Listeners[0].AttachedRoutes; n != 1 {
+		t.Fatalf("AttachedRoutes=%d, want 1 (only the accepted route, counted once)", n)
+	}
+}
+
+// Item 20: a sectionName naming no rule does not resolve, and partially
+// missing targetRefs are reported without dropping the resolved ones.
+func TestReconcilePolicyTargetsSectionNameAndMissing(t *testing.T) {
+	h := newHarness(t, gatewayClass(), gateway(),
+		httpRoute("ai", "chat", "chat.example.internal", t0, ruleSpec{name: "completions", backend: svcRef("", "llm", 80)}),
+		service("ai", "llm"), endpointSlice("ai", "llm", "10.0.0.1"),
+		policy("ai", "typo", t0, routeTarget("chat", "complet1ons")),
+		policy("ai", "partial", t0.Add(time.Second), routeTarget("chat", "completions"), routeTarget("gone", "")))
+	h.reconcile()
+	requireCond(t, "typo", h.policyConds("ai", "typo"), condAccepted, metav1.ConditionFalse, reasonTargetNotFound)
+	conds := h.policyConds("ai", "partial")
+	requireCond(t, "partial", conds, condAccepted, metav1.ConditionTrue, reasonAccepted)
+	requireCond(t, "partial", conds, condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+	for _, c := range conds {
+		if c.Type == condAccepted && !strings.Contains(c.Message, "HTTPRoute/gone") {
+			t.Fatalf("Accepted message %q does not name the missing target", c.Message)
+		}
+	}
+}
