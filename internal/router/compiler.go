@@ -84,30 +84,54 @@ type metaEntry struct {
 }
 
 // MatchMetadata returns the rule whose RFC 9728 metadata path equals the
-// request path on a matching host and listener protocol, or nil.
+// request path (a single trailing slash is ignored) on a matching host and
+// listener protocol, or nil. Hosts use MatchPath precedence: an exact
+// hostname beats the longest matching wildcard, which beats a rule without
+// hostnames; ties keep IR order.
 func (c *CompiledRouter) MatchMetadata(r *http.Request, proto Protocol) *CompiledRule {
 	if len(c.meta) == 0 {
 		return nil
 	}
-	es, ok := c.meta[r.URL.Path]
+	p := r.URL.Path
+	es, ok := c.meta[p]
+	if !ok && len(p) > 1 && p[len(p)-1] == '/' {
+		es, ok = c.meta[p[:len(p)-1]]
+	}
 	if !ok {
 		return nil
 	}
 	host := normalizeHost(r.Host)
+	var best *CompiledRule
+	bestScore := -1
 	for _, e := range es {
 		if e.protos&proto == 0 {
 			continue
 		}
-		if len(e.hosts) == 0 {
-			return e.rule
-		}
-		for _, h := range e.hosts {
-			if hostMatches(h, host) {
-				return e.rule
-			}
+		if s := e.hostScore(host); s > bestScore {
+			best, bestScore = e.rule, s
 		}
 	}
-	return nil
+	return best
+}
+
+// hostScore ranks how specifically e matches host: -1 no match, 0 any host,
+// 1+len for a wildcard, a value above every wildcard for an exact name.
+func (e *metaEntry) hostScore(host string) int {
+	if len(e.hosts) == 0 {
+		return 0
+	}
+	score := -1
+	for _, h := range e.hosts {
+		if !hostMatches(h, host) {
+			continue
+		}
+		s := 1 + len(h)
+		if !strings.HasPrefix(h, "*.") {
+			s = 1 << 20
+		}
+		score = max(score, s)
+	}
+	return score
 }
 
 // Rules returns every compiled rule (read-only).
