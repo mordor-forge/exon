@@ -276,7 +276,7 @@ func TestAdmitConcurrencyG2(t *testing.T) {
 	go func() { _, _, d := g.Admit(nil, get(ctx), ""); done <- d }()
 	waitUntil(t, "queued", func() bool { return g.QueueDepth() == 1 })
 	cancel()
-	if d := <-done; d.Status != 429 {
+	if d := <-done; !d.Canceled || d.Status != StatusClientClosed || d.Reason == ReasonQueueTimeout {
 		t.Fatalf("canceled: %+v", d)
 	}
 	r2()

@@ -5,15 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// Governed JSON keys (matched case-insensitively so case-folding upstream
-// decoders cannot be used to smuggle uncapped values).
+// Governed JSON keys, in folded form (see foldKey).
 var tokenKeys = []string{"max_tokens", "max_completion_tokens", "max_output_tokens"}
 
 const (
@@ -25,6 +23,46 @@ const (
 )
 
 var errInvalidJSON = errors.New("aiguard: invalid JSON")
+
+// foldKey is the single case folding used for both duplicate-key detection
+// and governed-key matching, so the two can never disagree.
+//
+// Keys match exactly or ASCII-case-insensitively, plus the only two
+// non-ASCII runes whose Unicode simple case folding reaches an ASCII
+// letter: U+017F (long s) folds to 's' and U+212A (Kelvin sign) to 'k'.
+// Folding those too keeps exon at least as broad as case-insensitive
+// upstream decoders (encoding/json, strings.EqualFold): a key such as
+// "max_to\u212aens" is governed as max_tokens, and duplicates under this
+// folding are rejected as invalid_json. No other non-ASCII rune is folded.
+func foldKey(k string) string {
+	ascii := true
+	for i := 0; i < len(k); i++ {
+		if c := k[i]; c >= 0x80 || ('A' <= c && c <= 'Z') {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return k
+	}
+	var b strings.Builder
+	b.Grow(len(k))
+	for _, r := range k {
+		switch {
+		case 'A' <= r && r <= 'Z':
+			r += 'a' - 'A'
+		case r == '\u017f':
+			r = 's'
+		case r == '\u212a':
+			r = 'k'
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// keyIs reports whether the JSON key k governs the folded name want.
+func keyIs(k, want string) bool { return foldKey(k) == want }
 
 // member is one object member and the byte span [start, end) of its value.
 type member struct {
@@ -56,7 +94,7 @@ func scanObject(data []byte) ([]member, error) {
 		if !ok {
 			return nil, errInvalidJSON
 		}
-		fold := strings.ToLower(key)
+		fold := foldKey(key)
 		if _, dup := seen[fold]; dup {
 			return nil, errInvalidJSON
 		}
@@ -83,21 +121,79 @@ func scanObject(data []byte) ([]member, error) {
 
 func isNull(v []byte) bool { return string(v) == "null" }
 
-// tokensOK reports whether a token-limit value is within cap: null, or an
-// integral, non-negative JSON number <= cap. Anything else (strings that a
-// lax upstream might coerce, fractions, huge exponents) is out of policy.
-func tokensOK(v []byte, limit int64) bool {
-	if isNull(v) {
-		return true
+// tokenCmp classifies a token-limit value against limit without float
+// rounding. ok is false when v is not a non-negative integral JSON number
+// (strings, booleans, objects, arrays, fractions such as 10.5 or 1e-1, and
+// negatives are all malformed: they are never clamped, since a lax upstream
+// could read them differently). Otherwise over reports v > limit; integral
+// exponent forms such as 4.096e3 or 1e30 are compared exactly.
+func tokenCmp(v []byte, limit int64) (over, ok bool) {
+	if len(v) == 0 || v[0] == '-' || v[0] < '0' || v[0] > '9' {
+		return false, false
 	}
-	if len(v) == 0 || (v[0] != '-' && (v[0] < '0' || v[0] > '9')) {
-		return false
+	// v is a JSON number (validated by the decoder): int [frac] [exp].
+	i := 0
+	for i < len(v) && v[i] >= '0' && v[i] <= '9' {
+		i++
 	}
-	f, err := strconv.ParseFloat(string(v), 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f != math.Trunc(f) {
-		return false
+	digits, scale := string(v[:i]), 0
+	if i < len(v) && v[i] == '.' {
+		j := i + 1
+		for j < len(v) && v[j] >= '0' && v[j] <= '9' {
+			j++
+		}
+		digits += string(v[i+1 : j])
+		scale = -(j - i - 1)
+		i = j
 	}
-	return f <= float64(limit)
+	return cmpScaled(digits, scale, v[i:], limit)
+}
+
+// cmpScaled compares digits × 10^(scale+exponent) with limit, where rest is
+// the optional "e[+-]ddd" suffix.
+func cmpScaled(digits string, scale int, rest []byte, limit int64) (over, ok bool) {
+	exp := int64(scale)
+	if len(rest) > 0 {
+		if rest[0] != 'e' && rest[0] != 'E' {
+			return false, false
+		}
+		e := string(rest[1:])
+		neg := strings.HasPrefix(e, "-")
+		e = strings.TrimLeft(e, "+-")
+		e = strings.TrimLeft(e, "0")
+		if len(e) > 9 { // |exponent| >= 1e9: saturate
+			e = "999999999"
+		}
+		n := int64(0)
+		if e != "" {
+			var err error
+			if n, err = strconv.ParseInt(e, 10, 64); err != nil {
+				return false, false
+			}
+		}
+		if neg {
+			n = -n
+		}
+		exp += n
+	}
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return false, true // zero, whatever the exponent
+	}
+	// Integral only if the negative exponent is covered by trailing zeros.
+	for exp < 0 && strings.HasSuffix(digits, "0") {
+		digits = digits[:len(digits)-1]
+		exp++
+	}
+	if exp < 0 {
+		return false, false
+	}
+	lim := strconv.FormatInt(limit, 10)
+	if n := int64(len(digits)) + exp; n != int64(len(lim)) {
+		return n > int64(len(lim)), true
+	}
+	full := digits + strings.Repeat("0", int(exp))
+	return full > lim, true
 }
 
 // effortOK reports whether an effort value is null or a known level <= cap.
@@ -133,10 +229,11 @@ func Inspect(body []byte, c *LLMConfig) ([]byte, Decision) {
 	}
 	val := func(m member) []byte { return body[m.start:m.end] }
 
-	// Model allowlist: always enforced, regardless of Action.
+	// Model allowlist: always enforced, regardless of Action. A blank
+	// (whitespace-only) model counts as missing.
 	model, hasModel := "", false
 	for _, m := range members {
-		if !strings.EqualFold(m.key, keyModel) {
+		if !keyIs(m.key, keyModel) {
 			continue
 		}
 		v := val(m)
@@ -146,7 +243,7 @@ func Inspect(body []byte, c *LLMConfig) ([]byte, Decision) {
 		if v[0] != '"' || json.Unmarshal(v, &model) != nil {
 			return body, reject(http.StatusBadRequest, ReasonInvalidJSON, msgInvalidJSON)
 		}
-		hasModel = model != ""
+		hasModel = strings.TrimSpace(model) != ""
 	}
 	if !hasModel {
 		if c.RequireModel {
@@ -161,7 +258,14 @@ func Inspect(body []byte, c *LLMConfig) ([]byte, Decision) {
 	if c.MaxOutputTokens > 0 {
 		capStr := strconv.FormatInt(c.MaxOutputTokens, 10)
 		for _, m := range members {
-			if !isTokenKey(m.key) || tokensOK(val(m), c.MaxOutputTokens) {
+			if !isTokenKey(m.key) || isNull(val(m)) {
+				continue
+			}
+			over, ok := tokenCmp(val(m), c.MaxOutputTokens)
+			if !ok {
+				return body, reject(http.StatusBadRequest, ReasonInvalidJSON, msgInvalidJSON)
+			}
+			if !over {
 				continue
 			}
 			if c.Action != ActionClamp {
@@ -172,33 +276,34 @@ func Inspect(body []byte, c *LLMConfig) ([]byte, Decision) {
 		}
 	}
 
-	// Effort fields. Nested containers must be objects (or null) even when
-	// no effort cap is configured, so malformed shapes never pass through.
-	var effortSpans []member
-	for _, m := range members {
-		switch {
-		case strings.EqualFold(m.key, keyReasoningEffort):
-			effortSpans = append(effortSpans, m)
-		case strings.EqualFold(m.key, keyReasoning), strings.EqualFold(m.key, keyOutputConfig):
-			v := val(m)
-			if isNull(v) {
-				continue
-			}
-			if v[0] != '{' {
-				return body, reject(http.StatusBadRequest, ReasonInvalidJSON, msgInvalidJSON)
-			}
-			inner, err := scanObject(v)
-			if err != nil {
-				return body, reject(http.StatusBadRequest, ReasonInvalidJSON, msgInvalidJSON)
-			}
-			for _, im := range inner {
-				if strings.EqualFold(im.key, keyEffort) {
-					effortSpans = append(effortSpans, member{key: im.key, start: m.start + im.start, end: m.start + im.end})
+	// Effort fields, only when an effort cap is configured. The nested
+	// containers must then be objects (or null): a malformed shape could
+	// otherwise carry an uncapped effort past the inspector.
+	if c.MaxEffort != EffortUnset {
+		var effortSpans []member
+		for _, m := range members {
+			switch {
+			case keyIs(m.key, keyReasoningEffort):
+				effortSpans = append(effortSpans, m)
+			case keyIs(m.key, keyReasoning), keyIs(m.key, keyOutputConfig):
+				v := val(m)
+				if isNull(v) {
+					continue
+				}
+				if v[0] != '{' {
+					return body, reject(http.StatusBadRequest, ReasonInvalidJSON, msgInvalidJSON)
+				}
+				inner, err := scanObject(v)
+				if err != nil {
+					return body, reject(http.StatusBadRequest, ReasonInvalidJSON, msgInvalidJSON)
+				}
+				for _, im := range inner {
+					if keyIs(im.key, keyEffort) {
+						effortSpans = append(effortSpans, member{key: im.key, start: m.start + im.start, end: m.start + im.end})
+					}
 				}
 			}
 		}
-	}
-	if c.MaxEffort != EffortUnset {
 		repl := `"` + c.MaxEffort.String() + `"`
 		for _, m := range effortSpans {
 			if effortOK(val(m), c.MaxEffort) {
@@ -231,8 +336,9 @@ func Inspect(body []byte, c *LLMConfig) ([]byte, Decision) {
 }
 
 func isTokenKey(k string) bool {
+	f := foldKey(k)
 	for _, t := range tokenKeys {
-		if strings.EqualFold(k, t) {
+		if f == t {
 			return true
 		}
 	}

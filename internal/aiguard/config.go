@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,8 +38,15 @@ type ConcurrencySpec struct {
 }
 
 // LLMSpec configures JSON request inspection.
+//
+// AllowedModels distinguishes nil from empty: in a tenant override, nil
+// (field absent or null) inherits the base allowlist, while an explicit
+// empty list `[]` clears it, so that tenant may use every model (and
+// requireModel then defaults to false). In the base spec nil and `[]`
+// both mean "every model". The field has no omitempty so `[]` survives a
+// JSON round trip.
 type LLMSpec struct {
-	AllowedModels      []string `json:"allowedModels,omitempty"`
+	AllowedModels      []string `json:"allowedModels"`
 	MaxOutputTokens    *int32   `json:"maxOutputTokens,omitempty"`
 	MaxReasoningEffort string   `json:"maxReasoningEffort,omitempty"`
 	Action             string   `json:"action,omitempty"`
@@ -164,6 +172,9 @@ func (c *LLMConfig) ModelAllowed(model string) bool {
 	return false
 }
 
+// noPolicy is the effective policy of a Config without a Base.
+var noPolicy Effective
+
 // Effective is the policy applying to one tenant.
 type Effective struct {
 	MaxBodyBytes int64      // 0 = unlimited
@@ -201,12 +212,34 @@ type Config struct {
 	Tenants     map[string]*Effective
 	Concurrency *ConcurrencyConfig
 	OnDemand    *OnDemandConfig
+	// FailClosed, when non-empty, is the internal reason this policy could
+	// not be compiled: every request is answered 503 policy_error. The
+	// reason is for logs and status only and is never sent to clients.
+	FailClosed string
+}
+
+// FailClosedConfig returns a policy that denies every request with 503
+// (reason policy_error) without reading its body or taking a slot.
+func FailClosedConfig(name, reason string) *Config {
+	if reason == "" {
+		reason = "invalid AIGuardPolicy"
+	}
+	return &Config{Name: name, Base: &Effective{}, Tenants: map[string]*Effective{}, FailClosed: reason}
+}
+
+// failClosedDecision is the decision of a FailClosed policy.
+func failClosedDecision() Decision {
+	return Decision{Outcome: OutcomeReject, Reason: ReasonPolicyError, Status: http.StatusServiceUnavailable,
+		RetryAfter: failClosedRetryAfter, Message: msgPolicyError}
 }
 
 // For returns the effective policy for tenant (its override, else Base).
 func (c *Config) For(tenant string) *Effective {
 	if e, ok := c.Tenants[tenant]; ok {
 		return e
+	}
+	if c.Base == nil {
+		return &noPolicy
 	}
 	return c.Base
 }
@@ -216,7 +249,8 @@ func (c *Config) LogValue() slog.Value {
 	if c == nil {
 		return slog.StringValue("none")
 	}
-	attrs := []slog.Attr{slog.String("name", c.Name), slog.Any("base", c.Base), slog.Int("tenants", len(c.Tenants))}
+	attrs := []slog.Attr{slog.String("name", c.Name), slog.Any("base", c.Base), slog.Int("tenants", len(c.Tenants)),
+		slog.Bool("failClosed", c.FailClosed != "")}
 	if cc := c.Concurrency; cc != nil {
 		attrs = append(attrs, slog.Group("concurrency", slog.Int("maxInFlight", cc.MaxInFlight),
 			slog.Int("maxQueueDepth", cc.MaxQueueDepth), slog.Duration("queueTimeout", cc.QueueTimeout)))

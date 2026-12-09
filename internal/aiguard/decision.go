@@ -45,11 +45,14 @@ const (
 	ReasonTenantLimit
 	ReasonBackendCold
 	ReasonInvalidJSON
+	// ReasonPolicyError marks a fail-closed (invalid) AIGuardPolicy.
+	ReasonPolicyError
 	NumReasons
 )
 
 var reasonNames = [NumReasons]string{"ok", "body_too_large", "model_denied", "tokens_exceeded", "effort_exceeded",
-	"tokens_clamped", "effort_clamped", "queue_full", "queue_timeout", "tenant_limit", "backend_cold", "invalid_json"}
+	"tokens_clamped", "effort_clamped", "queue_full", "queue_timeout", "tenant_limit", "backend_cold", "invalid_json",
+	"policy_error"}
 
 func (r Reason) String() string {
 	if r < NumReasons {
@@ -66,7 +69,16 @@ type Decision struct {
 	Status     int
 	RetryAfter int
 	Message    string
+	// Canceled reports that the request's own context ended (client
+	// disconnect or a caller deadline) while it waited for a concurrency
+	// slot. Status is then StatusClientClosed; callers must check Canceled
+	// first and never write the decision: nobody is listening, and the
+	// request was not shed by policy.
+	Canceled bool
 }
+
+// StatusClientClosed is the (never written) status of a Canceled decision.
+const StatusClientClosed = 499
 
 // Fixed, content-free decision messages.
 const (
@@ -80,7 +92,12 @@ const (
 	msgQueueFull      = "too many concurrent requests; retry later"
 	msgQueueTimeout   = "timed out waiting for a free request slot; retry later"
 	msgTenantLimit    = "too many concurrent requests for this tenant; retry later"
+	msgPolicyError    = "the AI guard policy of this route is unavailable; retry later"
+	msgCanceled       = "request canceled while queued"
 )
+
+// failClosedRetryAfter is the Retry-After of fail-closed decisions.
+const failClosedRetryAfter = 5
 
 func reject(status int, r Reason, msg string) Decision {
 	return Decision{Outcome: OutcomeReject, Reason: r, Status: status, Message: msg}
@@ -121,6 +138,10 @@ func (d Decision) WriteError(w http.ResponseWriter) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	if d.RetryAfter > 0 {
 		h.Set("Retry-After", strconv.Itoa(d.RetryAfter))
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		// The unread remainder of the body makes the connection unusable.
+		h.Set("Connection", "close")
 	}
 	h.Set("Content-Length", strconv.Itoa(len(body)+1))
 	w.WriteHeader(status)

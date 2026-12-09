@@ -80,9 +80,9 @@ func TestInspectRejectCaps(t *testing.T) {
 		{`{"model":"deepseek-x","max_output_tokens":8192}`, ReasonTokensExceeded},
 		{`{"model":"deepseek-x","MAX_TOKENS":8192}`, ReasonTokensExceeded},
 		{`{"model":"deepseek-x","max_tokens":8192}`, ReasonTokensExceeded},
-		{`{"model":"deepseek-x","max_tokens":"100"}`, ReasonTokensExceeded},
-		{`{"model":"deepseek-x","max_tokens":10.5}`, ReasonTokensExceeded},
-		{`{"model":"deepseek-x","max_tokens":-1}`, ReasonTokensExceeded},
+		{`{"model":"deepseek-x","max_tokens":"100"}`, ReasonInvalidJSON},
+		{`{"model":"deepseek-x","max_tokens":10.5}`, ReasonInvalidJSON},
+		{`{"model":"deepseek-x","max_tokens":-1}`, ReasonInvalidJSON},
 		{`{"model":"deepseek-x","max_tokens":1e400}`, ReasonTokensExceeded},
 		{`{"model":"deepseek-x","reasoning_effort":"high"}`, ReasonEffortExceeded},
 		{`{"model":"deepseek-x","reasoning":{"effort":"xhigh"}}`, ReasonEffortExceeded},
@@ -172,8 +172,6 @@ func TestInspectClampPreservesBytes(t *testing.T) {
 			{`{ "effort" : "max" }`, `{ "effort" : "medium" }`}}, ReasonTokensClamped},
 		{"unknown effort only", `{"model":"deepseek-a","reasoning_effort":"ultra" }`,
 			[][2]string{{`"ultra"`, `"medium"`}}, ReasonEffortClamped},
-		{"string tokens", `{"model":"deepseek-a","max_tokens":"99999"}`,
-			[][2]string{{`"99999"`, `4096`}}, ReasonTokensClamped},
 	}
 	for _, tc := range cases {
 		out, d := Inspect([]byte(tc.body), c)
@@ -231,6 +229,8 @@ func TestInspectNeverPanics(t *testing.T) {
 func FuzzInspect(f *testing.F) {
 	f.Add([]byte(`{"model":"deepseek-x","max_tokens":8192,"reasoning":{"effort":"max"}}`))
 	f.Add([]byte(`{"model":"claude-sonnet-5-5","output_config":{"effort":"ultra"}}`))
+	f.Add([]byte(`{"model":"deepseek-x","max_tokens":4.0961e3,"max_output_tokens":1e30,"max_completion_tokens":true}`))
+	f.Add([]byte("{\"model\":\"deepseek-x\",\"max_to\u212aens\":99999,\"rea\u017foning_effort\":\"max\"}"))
 	c := &LLMConfig{AllowedModels: []string{"deepseek-*", "claude-sonnet-5-5"}, MaxOutputTokens: 4096,
 		MaxEffort: EffortMedium, Action: ActionClamp, RequireModel: true}
 	f.Fuzz(func(t *testing.T, body []byte) {

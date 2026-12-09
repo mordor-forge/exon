@@ -21,11 +21,17 @@ type Registry struct {
 // NewRegistry returns an empty registry.
 func NewRegistry() *Registry { return &Registry{lims: map[string]*routeLimiter{}} }
 
-// NewGate binds cfg to the route rule key, reusing the live limiter when the
-// concurrency signature is unchanged. A replaced limiter keeps serving the
-// requests that hold its slots until they release.
+// NewGate binds cfg to the route rule key. The rule's live limiter is
+// reused across reloads; when the concurrency settings changed it is
+// reconfigured in place (never replaced), so in-flight and queued requests
+// keep counting against the new limits and capacity never transiently
+// doubles. A fail-closed config keeps the live limiter in the registry, so
+// fixing the policy restores it without a burst.
 func (r *Registry) NewGate(key string, cfg *Config) *Gate {
 	g := &Gate{cfg: cfg}
+	if cfg != nil && cfg.FailClosed != "" {
+		return g
+	}
 	if cfg == nil || cfg.Concurrency == nil {
 		if r != nil {
 			r.mu.Lock()
@@ -41,7 +47,13 @@ func (r *Registry) NewGate(key string, cfg *Config) *Gate {
 	sig := cfg.concurrencySignature()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if l, ok := r.lims[key]; ok && l.sig == sig {
+	if l, ok := r.lims[key]; ok {
+		l.mu.Lock()
+		same := l.sig == sig
+		l.mu.Unlock()
+		if !same {
+			l.update(cfg)
+		}
 		g.lim = l
 		return g
 	}
@@ -77,31 +89,34 @@ type Gate struct {
 // Config returns the gate's policy.
 func (g *Gate) Config() *Config { return g.cfg }
 
-// InFlight returns the route-level in-flight count (0 when unlimited).
+// InFlight returns the number of requests of this rule holding their
+// concurrency slots (route and/or tenant level); 0 without a limiter.
 func (g *Gate) InFlight() int64 {
 	if g == nil || g.lim == nil {
 		return 0
 	}
-	return g.lim.route.inFlight()
+	return g.lim.active.Load()
 }
 
-// QueueDepth returns the route-level wait-queue depth (0 when unlimited).
+// QueueDepth returns the number of requests of this rule waiting in any of
+// its queues (route or tenant); 0 without a limiter.
 func (g *Gate) QueueDepth() int64 {
 	if g == nil || g.lim == nil {
 		return 0
 	}
-	return g.lim.route.queueDepth()
+	return g.lim.queued.Load()
 }
 
-// BodyTooLarge reports whether err comes from a body cap (*http.MaxBytesError).
+// BodyTooLarge reports whether err comes from a body cap (*http.MaxBytesError,
+// as returned by http.MaxBytesReader and the w == nil fallback).
 func BodyTooLarge(err error) bool {
 	var mbe *http.MaxBytesError
 	return errors.As(err, &mbe)
 }
 
 // cappedBody makes reads fail with *http.MaxBytesError once more than limit
-// bytes were read. Used for streamed bodies whose cap is too large to
-// pre-buffer.
+// bytes were read. It is the fallback for streamed bodies when Admit has no
+// ResponseWriter (http.MaxBytesReader needs one to close the connection).
 type cappedBody struct {
 	rc    io.ReadCloser
 	limit int64
@@ -161,14 +176,19 @@ func withBody(r *http.Request, body []byte) *http.Request {
 }
 
 // Admit applies the body cap, LLM inspection and concurrency admission for
-// tenant. See the package documentation of the contract: when the returned
-// Decision has Status != 0 the request is denied and the caller writes
-// d.WriteError(w); otherwise the caller forwards the returned request and
-// calls release exactly once when the request completes.
+// tenant. When the returned Decision has Canceled set, the request context
+// ended while queued: write nothing. Otherwise, when Status != 0 the request
+// is denied and the caller writes d.WriteError(w); else the caller forwards
+// the returned request and calls release exactly once when it completes.
+//
+// w is only used to bound body reads with http.MaxBytesReader, which makes
+// net/http close the connection after a 413; it may be nil (tests).
 func (g *Gate) Admit(w http.ResponseWriter, r *http.Request, tenant string) (*http.Request, func(), Decision) {
-	_ = w // reserved: errors are written by the caller
 	if g == nil || g.cfg == nil {
 		return r, noop, Decision{}
+	}
+	if g.cfg.FailClosed != "" {
+		return r, noop, failClosedDecision()
 	}
 	eff := g.cfg.For(tenant)
 	out := r
@@ -188,7 +208,11 @@ func (g *Gate) Admit(w http.ResponseWriter, r *http.Request, tenant string) (*ht
 		}
 		switch {
 		case inspect || (r.ContentLength < 0 && limit <= MaxPrebufferBytes):
-			b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+			src := io.LimitReader(r.Body, limit+1)
+			if w != nil {
+				src = http.MaxBytesReader(w, r.Body, limit)
+			}
+			b, err := io.ReadAll(src)
 			if err != nil {
 				if BodyTooLarge(err) {
 					return r, noop, tooLarge
@@ -199,6 +223,8 @@ func (g *Gate) Admit(w http.ResponseWriter, r *http.Request, tenant string) (*ht
 				return r, noop, tooLarge
 			}
 			body, buffered = b, true
+		case r.ContentLength < 0 && w != nil:
+			out = withStream(r, http.MaxBytesReader(w, r.Body, limit))
 		case r.ContentLength < 0:
 			out = withStream(r, &cappedBody{rc: r.Body, limit: limit})
 		}

@@ -22,7 +22,7 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 func TestLimiterFIFOHandoff(t *testing.T) {
 	l := newLimiter(1, 3)
 	ctx := context.Background()
-	if err := l.acquire(ctx, time.Second); err != nil {
+	if err := l.acquire(ctx, time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	var mu sync.Mutex
@@ -32,7 +32,7 @@ func TestLimiterFIFOHandoff(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if err := l.acquire(ctx, 5*time.Second); err != nil {
+			if err := l.acquire(ctx, time.Now().Add(5*time.Second)); err != nil {
 				t.Error(err)
 				return
 			}
@@ -44,7 +44,7 @@ func TestLimiterFIFOHandoff(t *testing.T) {
 		waitUntil(t, "waiter queued", func() bool { return l.queueDepth() == int64(i+1) })
 	}
 	// A newcomer must not overtake queued waiters: the queue is full.
-	if err := l.acquire(ctx, time.Second); !errors.Is(err, errQueueFull) {
+	if err := l.acquire(ctx, time.Now().Add(time.Second)); !errors.Is(err, errQueueFull) {
 		t.Fatalf("newcomer: %v, want queue full", err)
 	}
 	if l.inFlight() != 1 {
@@ -63,16 +63,16 @@ func TestLimiterFIFOHandoff(t *testing.T) {
 func TestLimiterQueueFullAndTimeout(t *testing.T) {
 	l := newLimiter(1, 0)
 	ctx := context.Background()
-	if err := l.acquire(ctx, time.Second); err != nil {
+	if err := l.acquire(ctx, time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.acquire(ctx, time.Second); !errors.Is(err, errQueueFull) {
+	if err := l.acquire(ctx, time.Now().Add(time.Second)); !errors.Is(err, errQueueFull) {
 		t.Fatalf("depth 0: %v", err)
 	}
 	l2 := newLimiter(1, 1)
-	_ = l2.acquire(ctx, time.Second)
+	_ = l2.acquire(ctx, time.Now().Add(time.Second))
 	start := time.Now()
-	if err := l2.acquire(ctx, 200*time.Millisecond); !errors.Is(err, errQueueTimeout) {
+	if err := l2.acquire(ctx, time.Now().Add(200*time.Millisecond)); !errors.Is(err, errQueueTimeout) {
 		t.Fatalf("timeout: %v", err)
 	}
 	if el := time.Since(start); el < 190*time.Millisecond || el > 2*time.Second {
@@ -89,10 +89,10 @@ func TestLimiterQueueFullAndTimeout(t *testing.T) {
 
 func TestLimiterCancelWhileQueued(t *testing.T) {
 	l := newLimiter(1, 4)
-	_ = l.acquire(context.Background(), time.Second)
+	_ = l.acquire(context.Background(), time.Now().Add(time.Second))
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
-	go func() { errc <- l.acquire(ctx, time.Minute) }()
+	go func() { errc <- l.acquire(ctx, time.Now().Add(time.Minute)) }()
 	waitUntil(t, "queued", func() bool { return l.queueDepth() == 1 })
 	cancel()
 	if err := <-errc; !errors.Is(err, context.Canceled) {
@@ -114,7 +114,7 @@ func TestLimiterRaceNoLeak(t *testing.T) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%7)*time.Millisecond)
 			defer cancel()
-			if err := l.acquire(ctx, time.Duration(i%5)*time.Millisecond+time.Microsecond); err == nil {
+			if err := l.acquire(ctx, time.Now().Add(time.Duration(i%5)*time.Millisecond+time.Microsecond)); err == nil {
 				if n := l.inFlight(); n > 3 {
 					t.Errorf("inflight %d > max", n)
 				}
@@ -147,16 +147,17 @@ func TestRegistryPreservesLimiter(t *testing.T) {
 	if g2.InFlight() != 1 || g2.lim != g1.lim {
 		t.Fatalf("reload reset the limiter: inflight=%d", g2.InFlight())
 	}
-	// Changed config: fresh limiter; old one keeps its holder.
+	// Changed config: the live limiter is reconfigured in place and keeps
+	// counting its holder (no transient old+new capacity).
 	spec.Concurrency.MaxInFlight = 3
 	cfg3, _ := spec.Build("ns/a")
 	g3 := reg.NewGate("ns/r/0", cfg3)
-	if g3.lim == g1.lim || g3.InFlight() != 0 || g1.InFlight() != 1 {
-		t.Fatal("changed config must swap the limiter")
+	if g3.lim != g1.lim || g3.InFlight() != 1 {
+		t.Fatalf("changed config must update in place: inflight=%d", g3.InFlight())
 	}
 	rel()
 	rel() // idempotent
-	if g1.InFlight() != 0 {
+	if g1.InFlight() != 0 || g3.InFlight() != 0 {
 		t.Fatal("double release miscounted")
 	}
 	reg.Retain(map[string]struct{}{})
