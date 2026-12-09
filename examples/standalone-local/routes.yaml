@@ -76,7 +76,6 @@ authPolicies:
       authorization:
         - name: invokers
           requiredScopes: ["llm:invoke"]
-          tenant: default
       tenant:
         source: Claim
         claimName: org

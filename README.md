@@ -114,7 +114,13 @@ within `1e-9`.
   unauthenticated. `alg: none`, `HS*`, missing or wrong `aud`, wrong `iss`,
   tokens in query strings or cookies, and identity headers from peers
   outside `trustedProxyCIDRs` are always rejected. An invalid
-  `AIGuardPolicy` also turns its rules into `503`.
+  `AIGuardPolicy` turns its rules into `503` in the guard (reason
+  `policy_error`), leaving any `AuthPolicy` on the same rule intact.
+- **Canonical paths only.** Request targets with `.` or `..` segments
+  (raw or percent-encoded), empty segments (`//`), encoded slashes or
+  backslashes (`%2F`, `%5C`), backslashes or NULs get `400` before route
+  matching, so no path can match one rule's policies while the upstream
+  resolves it to another.
 - **No token or prompt leaks.** JWTs, `Authorization` values, upstream
   secrets and request/response bodies never reach logs, metrics, status or
   error bodies. Config types redact themselves through `slog.LogValuer`.
@@ -284,7 +290,7 @@ EdDSA, JWK/JWKS, OIDC discovery and RFC 9728 metadata.
 | `jwt` | `issuer` (exact `iss`), `jwksURL` (optional; OIDC discovery otherwise), `audiences` (required, 1 to 16), `allowedAlgorithms` (default `RS256`, `ES256`, `EdDSA`), `allowedTypes` (`typ` allow-list, e.g. `at+jwt`), `clockSkew` (default 15s, max 60s), `jwksRefreshInterval` (default 5m, min 30s), `jwksMaxStale` (default 1h, min 1m), `tls` (`caSecretRef`, `serverName`, `insecureSkipVerify`), `protectedResourceMetadata` |
 | `jwt.protectedResourceMetadata` | `enabled` (default `true`), `resource` (default first audience), `authorizationServers` (default `[issuer]`), `scopesSupported`, `metadataPath` |
 | `trustedHeaders` | `trustedProxyCIDRs` (required; the peer address of the TCP connection must match), `userHeader`, `groupsHeader` |
-| `authorization[]` | Rules matched in order; the first match wins. `requiredScopes`, `allowedClientIDs`, `allowedSubjects`, `allowedTrustedUsers`, `requiredClaims` (claim → allowed values), `tenant`. With rules present, a caller that matches none gets `403`. |
+| `authorization[]` | Rules matched in order; the first match wins. `name` (used as the tenant with `source: RuleName`), `requiredScopes`, `allowedClientIDs`, `allowedSubjects`, `allowedTrustedUsers`, `requiredClaims` (claim → allowed values), `tenant`. With rules present, a caller that matches none gets `403`. |
 | `tenant` | `source` (`RuleName` default, `ClientID`, `Subject`, `TrustedUser`, `Claim` + `claimName`), `defaultTenant`, `allowedMetricTenants` (metric label allow-list) |
 | `stripHeaders` | Extra request headers to remove. Spoofable identity headers (`X-Forwarded-User`, `X-Auth-Request-*`, `Tailscale-User-*`, …) are always removed. |
 | `forwardBearerToken` | Pass the client's `Authorization` upstream (default `false`: stripped) |
@@ -294,14 +300,26 @@ EdDSA, JWK/JWKS, OIDC discovery and RFC 9728 metadata.
 Request flow on a protected rule:
 
 - `GET`/`HEAD` on `/.well-known/oauth-protected-resource<rule path prefix>`
-  returns RFC 9728 metadata, unauthenticated and never forwarded upstream.
+  (a trailing slash is accepted) returns RFC 9728 metadata, unauthenticated
+  and never forwarded upstream. When several rules share the path, the
+  most specific hostname wins (exact > longest wildcard > any). Any other
+  path under that prefix on a protected rule is a local `404`.
+  `metadataPath` must start with `/.well-known/`.
 - A missing token gets `401` with
   `WWW-Authenticate: Bearer realm="exon", resource_metadata="…"`. An invalid,
   expired or wrong-audience token gets `401 error="invalid_token"`, and a
   valid token without the required scope gets
   `403 error="insufficient_scope"`. Errors are JSON, never redirects.
+  `TrustedHeaders`-only rules deny without a `Bearer` challenge.
 - Tokens are verified on every request. A token issued for another route's
   audience is not accepted.
+- With `enforceStreamExpiry`, a token that expires before the response
+  starts gets `401 error="invalid_token"`; one that expires mid-stream
+  resets the stream (never a clean end-of-stream), and downstream writes
+  get a deadline at the expiry, so a stalled client cannot keep the stream
+  or its concurrency slot.
+- Verified identity headers are added after hop-by-hop processing, so a
+  client cannot remove them by naming them in `Connection`.
 - JWKS keys are shared per issuer and cached stale-while-revalidate. An
   unknown `kid` forces at most one refresh per 15 s. Redirects are never
   followed. Past `jwksMaxStale` without a successful fetch the rule answers
@@ -309,7 +327,7 @@ Request flow on a protected rule:
 
 The API server rejects `HS*` and `none` algorithms, a missing `jwt` in `JWT`
 mode, a missing `trustedHeaders` in `TrustedHeaders`/`AnyOf`/`AllOf` mode,
-an empty `audiences`, `clockSkew` above 60s, `source: Claim` without
+an empty `audiences`, an `issuer` with a query or fragment, `clockSkew` above 60s, `source: Claim` without
 `claimName`, a non-Gateway-API group, and `sectionName` on a `Gateway`.
 
 Precedence: `HTTPRoute` with `sectionName` > `HTTPRoute` > `Gateway`.
@@ -327,9 +345,9 @@ before the BPRG attempt loop.
 |---|---|
 | `targetRefs[]` | `HTTPRoute` (optionally `sectionName`), `Service` or `ExternalBackend`, same rules as `ExonPolicy` |
 | `maxRequestBodyBytes` | Hard body cap (`413`), including chunked bodies. Default 1 MiB when `llm` is set. |
-| `concurrency` | `maxInFlight` (1 to 100000), `maxQueueDepth` (FIFO, default 0), `queueTimeout` (default 10s), `retryAfterSeconds` (default 5). A full queue or a timeout gets `429` with `Retry-After`. Slots are released on completion, client disconnect or panic, and limiters survive unrelated reloads. |
-| `llm` | OpenAI / Anthropic JSON inspection on `POST`: `allowedModels` (exact or `prefix*`), `maxOutputTokens` (`max_tokens`, `max_completion_tokens`, `max_output_tokens`), `maxReasoningEffort` (`minimal` … `max`; `reasoning_effort`, `reasoning.effort`, `output_config.effort`), `action` (`Reject` → `403`, `Clamp` → rewrite), `requireModel`. Clamping splices the original bytes, updates `Content-Length` and feeds the BPRG replay buffer. Malformed JSON or duplicate keys get `400`. |
-| `onDemand` | `enabled`, `retryAfterSeconds` (default 30), `message`. A refused connection to a scaled-to-zero backend gets `503` with `Retry-After` after one attempt, with no retry storm. |
+| `concurrency` | `maxInFlight` (1 to 100000), `maxQueueDepth` (FIFO, default 0), `queueTimeout` (default 10s), `retryAfterSeconds` (default 5). A full queue or a timeout gets `429` with `Retry-After`; `queueTimeout` is one budget across the tenant and route queues and must be > 0. A client that leaves while queued is an abort, not a `429`. Slots are released on completion, client disconnect or panic. Limiters survive reloads, and changed limits are applied in place. |
+| `llm` | OpenAI / Anthropic JSON inspection on `POST`, `PUT` and `PATCH`: `allowedModels` (exact or `prefix*`), `maxOutputTokens` (`max_tokens`, `max_completion_tokens`, `max_output_tokens`), `maxReasoningEffort` (`minimal` … `max`; `reasoning_effort`, `reasoning.effort`, `output_config.effort`), `action` (`Reject` → `403`, `Clamp` → rewrite), `requireModel`. Clamping splices the original bytes, updates `Content-Length` and feeds the BPRG replay buffer. Malformed JSON, duplicate keys and token limits that are not non-negative integers get `400`. In `tenants[].llm`, an explicit `allowedModels: []` clears the base allow-list; leaving it out inherits it. |
+| `onDemand` | `enabled`, `retryAfterSeconds` (default 30), `message`. A refused connection (`ECONNREFUSED`, not a timeout or DNS failure) or a pool with no endpoints gets `503` with `Retry-After` after one attempt, with no failover or retry storm and no governor sample. |
 | `tenants[]` | Per-tenant overrides keyed by the `AuthPolicy` tenant: `maxInFlight` (share of the target's slots, `429 tenant_limit`), `maxRequestBodyBytes`, `llm` |
 
 Precedence: `HTTPRoute` with `sectionName` > `HTTPRoute` > `Service` or
@@ -377,7 +395,7 @@ every `--reload-interval`). See
 
 | Kind | Details |
 |---|---|
-| Prometheus metrics (`:9090/metrics`) | Gateway counters: `exon_gateway_requests_total`, `exon_gateway_attempts_total`, `exon_gateway_unmatched_requests_total`, `exon_router_reloads_total`; histogram `exon_gateway_request_duration_seconds`. Per-rule governor gauges: `exon_governor_mode`, `exon_governor_active_tau_seconds`, `exon_governor_timer_active`, `exon_governor_mu_hat`, `exon_governor_t_f_hat_seconds`, `exon_governor_t_s_hat_seconds`, `exon_governor_cv_mix2_hat`, `exon_governor_delta_sep`, `exon_governor_rho_est`, `exon_governor_leak_est`, `exon_governor_pred_rho_eff`, `exon_governor_pred_a_work`, `exon_governor_pred_goodput_per_second`, `exon_governor_events`. Guards: `exon_auth_decisions_total{namespace,route,rule,outcome,reason}`, `exon_jwks_refresh_total{issuer,outcome}`, `exon_aiguard_decisions_total{namespace,route,rule,tenant,outcome,reason}`, gauges `exon_aiguard_inflight` and `exon_aiguard_queue_depth`. Guard denials count as `outcome="denied"` in `exon_gateway_requests_total`. |
+| Prometheus metrics (`:9090/metrics`) | Gateway counters: `exon_gateway_requests_total`, `exon_gateway_attempts_total`, `exon_gateway_unmatched_requests_total`, `exon_router_reloads_total`; histogram `exon_gateway_request_duration_seconds`. Per-rule governor gauges: `exon_governor_mode`, `exon_governor_active_tau_seconds`, `exon_governor_timer_active`, `exon_governor_mu_hat`, `exon_governor_t_f_hat_seconds`, `exon_governor_t_s_hat_seconds`, `exon_governor_cv_mix2_hat`, `exon_governor_delta_sep`, `exon_governor_rho_est`, `exon_governor_leak_est`, `exon_governor_pred_rho_eff`, `exon_governor_pred_a_work`, `exon_governor_pred_goodput_per_second`, `exon_governor_events`. Guards: `exon_auth_decisions_total{namespace,route,rule,outcome,reason}`, `exon_jwks_refresh_total{issuer,outcome}`, `exon_aiguard_decisions_total{namespace,route,rule,tenant,outcome,reason}`, gauges `exon_aiguard_inflight` and `exon_aiguard_queue_depth`. Guard denials count as `outcome="denied"` in `exon_gateway_requests_total`. Each request records at most one auth and one guard decision (a later `413`, cold-backend `503` or expiry replaces the admission verdict). The guard `reason` enum adds `policy_error` (invalid `AIGuardPolicy`). The `issuer` label never carries userinfo, query or fragment. |
 | OTLP/HTTP | Metrics and spans, enabled with `--otlp-endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT` |
 | [`examples/observability/`](examples/observability/) | `VMServiceScrape`, `ServiceMonitor`, an OTLP env patch, and `alerts.yaml` (sustained `BLOCKED_OVERLOAD` or `BLOCKED_INVERSION`, predicted utilization near `rho_crit`, high abort rate, unavailable requests, router reload failures) |
 
