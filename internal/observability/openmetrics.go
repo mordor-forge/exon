@@ -71,13 +71,18 @@ func (m *RouteMetrics) Request(o RequestOutcome, idempotent bool, seconds float6
 		i = 1
 	}
 	m.requests[o][i].Add(1)
+	if !(seconds >= 0) || math.IsInf(seconds, 1) { // NaN, negative or +Inf
+		seconds = 0
+	}
+	// count is incremented before the bucket and Collect reads buckets before
+	// count, so a concurrent scrape never sees a bucket ahead of the count.
+	m.count.Add(1)
 	for b, ub := range DurationBuckets {
 		if seconds <= ub {
 			m.buckets[b].Add(1)
 			break
 		}
 	}
-	m.count.Add(1)
 	for {
 		old := m.sumBits.Load()
 		if m.sumBits.CompareAndSwap(old, math.Float64bits(math.Float64frombits(old)+seconds)) {
@@ -230,7 +235,9 @@ func (r *Registry) Collect() []Family {
 			cum += m.buckets[b].Load()
 			h.Buckets[b] = cum
 		}
-		h.Count = m.count.Load()
+		// Read after the buckets (see Request); clamp defensively so the
+		// +Inf bucket is always >= every finite bucket.
+		h.Count = max(m.count.Load(), cum)
 		h.Sum = math.Float64frombits(m.sumBits.Load())
 		dur.Hists = append(dur.Hists, h)
 	}

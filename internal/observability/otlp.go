@@ -265,15 +265,18 @@ func (e *Exporter) EncodeMetrics(fams []Family, now time.Time) []byte {
 								h.msg(1, func(dp *pb) { // HistogramDataPoint
 									dp.fixed64(2, start)
 									dp.fixed64(3, ts)
-									dp.fixed64(4, hs.Count)
+									dp.fixed64(4, max(hs.Count, lastBucket(hs.Buckets)))
 									dp.double(5, hs.Sum)
 									var counts pb
 									prev := uint64(0)
 									for _, c := range hs.Buckets {
+										// Cumulative inputs must never go backwards; a
+										// non-monotonic source must not wrap to 2^64-1.
+										c = max(c, prev)
 										counts.b = binary.LittleEndian.AppendUint64(counts.b, c-prev)
 										prev = c
 									}
-									counts.b = binary.LittleEndian.AppendUint64(counts.b, hs.Count-prev)
+									counts.b = binary.LittleEndian.AppendUint64(counts.b, max(hs.Count, prev)-prev)
 									dp.bytesField(6, counts.b) // packed fixed64 bucket_counts
 									var bounds pb
 									for _, ub := range hs.Bounds {
@@ -293,6 +296,13 @@ func (e *Exporter) EncodeMetrics(fams []Family, now time.Time) []byte {
 		})
 	})
 	return out.b
+}
+
+func lastBucket(b []uint64) uint64 {
+	if len(b) == 0 {
+		return 0
+	}
+	return b[len(b)-1]
 }
 
 // EncodeSpans builds an ExportTraceServiceRequest.
