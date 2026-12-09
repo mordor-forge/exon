@@ -216,9 +216,20 @@ oldest wins (ties broken by name) and the other is `Conflicted`.
 `status.governors[]` mirrors each governed rule's snapshot: mode, events, τ,
 `mu_hat`, `t_F`, `t_S`, CV², `delta_sep`, `rho_est`, predicted `rho_eff`, DAF,
 `leak_est` and predicted `G_ec`. Only the leader writes it, every
-`--status-sync-interval` or on a mode change. Conditions are `Accepted` and
-`Programmed`, with reasons `Conflicted`, `Invalid`, `TargetNotFound` and
-`InvalidSecretRef`.
+`--status-sync-interval` or on a mode change.
+
+Conditions:
+
+- `Accepted` and `Programmed`, with reasons `Conflicted`, `Invalid` and
+  `TargetNotFound`.
+- `ResolvedRefs`, which is `False` with reason `InvalidSecretRef` when the
+  MetricsAPI `authSecretRef` cannot be read. The policy stays programmed,
+  and the learned governor is kept:
+  - with its last-known-good credentials, if it ever had any;
+  - otherwise with `SelfEstimated` telemetry.
+
+`authSecretRef` is read only in `MetricsAPI` mode. An empty selector means no
+authentication.
 
 ### `ExternalBackend` (short name `extb`)
 

@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -110,6 +111,7 @@ type Translator struct {
 
 	lkgPools map[string]*router.BackendPool
 	lkgCerts map[string]router.TLSCert
+	lkgAuth  map[string]string // ExonPolicy MetricsAPI credentials
 }
 
 // NewTranslator returns a Translator for controllerName.
@@ -118,7 +120,7 @@ func NewTranslator(controllerName, className string, addresses []string) *Transl
 		controllerName = DefaultControllerName
 	}
 	return &Translator{ControllerName: controllerName, GatewayClassName: className, Addresses: addresses,
-		lkgPools: map[string]*router.BackendPool{}, lkgCerts: map[string]router.TLSCert{}}
+		lkgPools: map[string]*router.BackendPool{}, lkgCerts: map[string]router.TLSCert{}, lkgAuth: map[string]string{}}
 }
 
 func nn(ns, name string) types.NamespacedName { return types.NamespacedName{Namespace: ns, Name: name} }
@@ -161,6 +163,7 @@ type translation struct {
 	listeners   map[types.NamespacedName][]*listenerState
 	ourGateways []*gatewayv1.Gateway
 	secretErrs  map[types.NamespacedName]error
+	liveAuth    map[string]bool // lkgAuth keys referenced by this snapshot
 }
 
 // Translate builds the snapshot and every desired status from in.
@@ -170,6 +173,9 @@ func (t *Translator) Translate(ctx context.Context, in *Inputs) *Result {
 	}
 	if t.lkgCerts == nil {
 		t.lkgCerts = map[string]router.TLSCert{}
+	}
+	if t.lkgAuth == nil {
+		t.lkgAuth = map[string]string{}
 	}
 	tr := &translation{
 		t: t, ctx: ctx, in: in,
@@ -191,6 +197,7 @@ func (t *Translator) Translate(ctx context.Context, in *Inputs) *Result {
 		routesByNN: map[types.NamespacedName]*gatewayv1.HTTPRoute{},
 		listeners:  map[types.NamespacedName][]*listenerState{},
 		secretErrs: map[types.NamespacedName]error{},
+		liveAuth:   map[string]bool{},
 	}
 	for i := range in.Namespaces {
 		tr.namespaces[in.Namespaces[i].Name] = &in.Namespaces[i]
@@ -622,6 +629,8 @@ type policyState struct {
 	targets  []router.TargetRef
 	refIndex int // index into the conflict-resolution slice, -1 if invalid
 	rules    []string
+	// secretErr is a non-fatal Secret problem (policy still programmed).
+	secretErr error
 }
 
 func normalizeTarget(ns string, t v1alpha1.PolicyTargetReference) router.TargetRef {
@@ -660,15 +669,10 @@ func (tr *translation) policies() ([]*policyState, map[router.TargetRef]int, map
 			ps.err = fmt.Errorf("spec: %w", err)
 			continue
 		}
-		auth := ""
-		if c := p.Spec.Cancellation; c != nil && c.Telemetry != nil && c.Telemetry.AuthSecretRef != nil {
-			ref := c.Telemetry.AuthSecretRef
-			v, err := tr.secretValue(p.Namespace, ref.Name, ref.Key)
-			if err != nil {
-				ps.err = fmt.Errorf("cancellation.telemetry.authSecretRef: %w", err)
-				continue
-			}
-			auth = strings.TrimRight(string(v), "\r\n")
+		auth, err := tr.policyAuth(p, &spec, ps)
+		if err != nil {
+			ps.err = err
+			continue
 		}
 		cfg, err := spec.Build(p.Namespace+"/"+p.Name, auth)
 		if err != nil {
@@ -679,6 +683,11 @@ func (tr *translation) policies() ([]*policyState, map[router.TargetRef]int, map
 		ps.refIndex = len(refs)
 		refs = append(refs, router.PolicyRef{Namespace: p.Namespace, Name: p.Name, Created: p.CreationTimestamp.Time, Targets: ps.targets})
 		refOwner = append(refOwner, ps)
+	}
+	for k := range tr.t.lkgAuth {
+		if !tr.liveAuth[k] {
+			delete(tr.t.lkgAuth, k)
+		}
 	}
 	owners, conflicted := router.ResolveConflicts(refs)
 	// Re-key owners/conflicts to indices into states.
@@ -695,6 +704,46 @@ func (tr *translation) policies() ([]*policyState, map[router.TargetRef]int, map
 		conf[stateIdx[refOwner[ri]]] = true
 	}
 	return states, out, conf
+}
+
+// policyAuth resolves the MetricsAPI Authorization value of p.
+//
+//   - The Secret is only read in MetricsAPI mode; an empty selector
+//     (`authSecretRef: {name: "", key: ""}`, as in the SPEC example) means
+//     "no auth". A half-filled selector is a spec error.
+//   - If the Secret becomes unreadable, the policy keeps its last-known-good
+//     token; without one it falls back to SelfEstimated telemetry. Either way
+//     the policy stays programmed (governance and learned governor state are
+//     never dropped) and ps.secretErr surfaces ResolvedRefs=False.
+func (tr *translation) policyAuth(p *v1alpha1.ExonPolicy, spec *router.PolicySpec, ps *policyState) (string, error) {
+	c := p.Spec.Cancellation
+	if c == nil || c.Telemetry == nil || !strings.EqualFold(c.Telemetry.Mode, "MetricsAPI") {
+		return "", nil
+	}
+	ref := c.Telemetry.AuthSecretRef
+	if ref == nil || (ref.Name == "" && ref.Key == "") {
+		return "", nil
+	}
+	if ref.Name == "" || ref.Key == "" {
+		return "", errors.New("cancellation.telemetry.authSecretRef requires both name and key")
+	}
+	lkgKey := p.Namespace + "/" + p.Name + "|" + ref.Name + "|" + ref.Key
+	tr.liveAuth[lkgKey] = true
+	v, err := tr.secretValue(p.Namespace, ref.Name, ref.Key)
+	if err == nil {
+		auth := strings.TrimRight(string(v), "\r\n")
+		tr.t.lkgAuth[lkgKey] = auth
+		return auth, nil
+	}
+	if auth, ok := tr.t.lkgAuth[lkgKey]; ok {
+		ps.secretErr = fmt.Errorf("cancellation.telemetry.authSecretRef: %w (using last-known-good credentials)", err)
+		return auth, nil
+	}
+	ps.secretErr = fmt.Errorf("cancellation.telemetry.authSecretRef: %w (falling back to SelfEstimated telemetry)", err)
+	if spec.Cancellation != nil && spec.Cancellation.Telemetry != nil {
+		spec.Cancellation.Telemetry.Mode = "SelfEstimated"
+	}
+	return "", nil
 }
 
 func (tr *translation) targetExists(t router.TargetRef) bool {
@@ -717,16 +766,24 @@ func (tr *translation) policyStatus(states []*policyState, conflicted map[int]bo
 		p := ps.obj
 		gen := p.Generation
 		k := nn(p.Namespace, p.Name)
+		// ResolvedRefs is always emitted so a recovered Secret clears a
+		// stale False (status merges keep conditions that are not set).
+		refs := newCond(condResolvedRefs, true, reasonResolvedRefs, "", gen)
+		if ps.secretErr != nil {
+			refs = newCond(condResolvedRefs, false, reasonInvalidSecretRef, ps.secretErr.Error(), gen)
+		}
 		switch {
 		case ps.err != nil:
 			tr.res.Policies[k] = []metav1.Condition{
 				newCond(condAccepted, false, reasonInvalid, ps.err.Error(), gen),
 				newCond(condProgrammed, false, reasonInvalid, "", gen),
+				refs,
 			}
 		case conflicted[i]:
 			tr.res.Policies[k] = []metav1.Condition{
 				newCond(condAccepted, false, reasonConflicted, "an older ExonPolicy already targets the same object", gen),
 				newCond(condProgrammed, false, reasonConflicted, "", gen),
+				refs,
 			}
 		default:
 			exists := false
@@ -740,6 +797,7 @@ func (tr *translation) policyStatus(states []*policyState, conflicted map[int]bo
 				tr.res.Policies[k] = []metav1.Condition{
 					newCond(condAccepted, false, reasonTargetNotFound, "no targetRef resolves to an existing object", gen),
 					newCond(condProgrammed, false, reasonTargetNotFound, "", gen),
+					refs,
 				}
 				continue
 			}
@@ -753,6 +811,7 @@ func (tr *translation) policyStatus(states []*policyState, conflicted map[int]bo
 			tr.res.Policies[k] = []metav1.Condition{
 				newCond(condAccepted, true, reasonAccepted, "", gen),
 				newCond(condProgrammed, bound, pick(bound, reasonProgrammed, reasonNoAttachedRoutes), msg, gen),
+				refs,
 			}
 		}
 	}

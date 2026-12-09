@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,6 +183,78 @@ func TestReconcileExternalBackendInvalidCAKeepsLKG(t *testing.T) {
 	if eps := h.rule("ai/ext/0").Picker.Endpoints(); len(eps) != 1 || string(eps[0].Pool.Transport.CAPEM) != string(caPEM) {
 		t.Fatal("last-known-good pool with the valid CA not preserved")
 	}
+}
+
+func telemetryPolicy(name, mode string, ref *v1alpha1.SecretKeySelector, routes ...string) *v1alpha1.ExonPolicy {
+	var targets []v1alpha1.PolicyTargetReference
+	for _, r := range routes {
+		targets = append(targets, routeTarget(r, ""))
+	}
+	p := policy("ai", name, t0, targets...)
+	p.Spec.Cancellation = &v1alpha1.CancellationSpec{Telemetry: &v1alpha1.TelemetrySpec{
+		Mode: mode, AuthSecretRef: ref,
+	}}
+	if mode == "MetricsAPI" {
+		p.Spec.Cancellation.Telemetry.QueryURL = "http://metrics.example.internal:8428"
+		p.Spec.Cancellation.Telemetry.Query = "avg(util)"
+	}
+	return p
+}
+
+// Item 12: an empty authSecretRef is ignored in SelfEstimated mode; a
+// MetricsAPI credential Secret that disappears keeps the policy programmed
+// (last-known-good token, or SelfEstimated fallback) with ResolvedRefs=False,
+// and never replaces the learned governor.
+func TestReconcilePolicyTelemetrySecretLKG(t *testing.T) {
+	tok := &corev1.Secret{ObjectMeta: meta0("ai", "vm-token", t0), Data: map[string][]byte{"token": []byte("Bearer abc\r\n")}}
+	h := newHarness(t, gatewayClass(), gateway(),
+		httpRoute("ai", "a", "a.example.internal", t0, ruleSpec{backend: svcRef("", "llm", 80)}),
+		httpRoute("ai", "b", "b.example.internal", t0, ruleSpec{backend: svcRef("", "llm", 80)}),
+		httpRoute("ai", "c", "c.example.internal", t0, ruleSpec{backend: svcRef("", "llm", 80)}),
+		service("ai", "llm"), endpointSlice("ai", "llm", "10.0.0.1"), tok,
+		telemetryPolicy("self", "SelfEstimated", &v1alpha1.SecretKeySelector{}, "a"),
+		telemetryPolicy("metrics", "MetricsAPI", &v1alpha1.SecretKeySelector{Name: "vm-token", Key: "token"}, "b"),
+		telemetryPolicy("missing", "MetricsAPI", &v1alpha1.SecretKeySelector{Name: "never-created", Key: "token"}, "c"))
+	h.reconcile()
+
+	requireCond(t, "self", h.policyConds("ai", "self"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+	requireCond(t, "self", h.policyConds("ai", "self"), condResolvedRefs, metav1.ConditionTrue, reasonResolvedRefs)
+	requireCond(t, "metrics", h.policyConds("ai", "metrics"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+	rb := h.rule("ai/b/0")
+	if rb.Policy.Telemetry.Mode != router.TelemetryMetricsAPI || rb.Policy.Telemetry.AuthHeader != "Bearer abc" {
+		t.Fatalf("metrics policy telemetry %+v", rb.Policy.Telemetry.Mode)
+	}
+	gov := rb.Governor
+	// Never-resolvable credentials: governed with SelfEstimated telemetry.
+	requireCond(t, "missing", h.policyConds("ai", "missing"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+	requireCond(t, "missing", h.policyConds("ai", "missing"), condResolvedRefs, metav1.ConditionFalse, reasonInvalidSecretRef)
+	if rc := h.rule("ai/c/0"); rc.Policy == nil || rc.Policy.Telemetry.Mode != router.TelemetrySelfEstimated || rc.Governor == nil {
+		t.Fatal("policy without credentials did not fall back to SelfEstimated governance")
+	}
+
+	if err := h.c.Delete(h.ctx, tok); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	requireCond(t, "metrics (secret gone)", h.policyConds("ai", "metrics"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+	requireCond(t, "metrics (secret gone)", h.policyConds("ai", "metrics"), condResolvedRefs, metav1.ConditionFalse, reasonInvalidSecretRef)
+	rb = h.rule("ai/b/0")
+	if rb.Policy == nil || rb.Policy.Telemetry.AuthHeader != "Bearer abc" || rb.Governor != gov {
+		t.Fatal("last-known-good credentials or governor not preserved")
+	}
+	for _, c := range h.policyConds("ai", "metrics") {
+		if strings.Contains(c.Message, "abc") {
+			t.Fatal("secret value leaked into status")
+		}
+	}
+
+	// Recovery clears the stale ResolvedRefs=False.
+	tok.ResourceVersion = ""
+	if err := h.c.Create(h.ctx, tok); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	requireCond(t, "metrics (recovered)", h.policyConds("ai", "metrics"), condResolvedRefs, metav1.ConditionTrue, reasonResolvedRefs)
 }
 
 type recordingReader struct {
