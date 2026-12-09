@@ -29,7 +29,12 @@ retried.
    default `LoadRestrictionsRootOnly` refuses files outside the overlay, so
    do not reference `../observability/` directly (or build with
    `kustomize build --load-restrictor LoadRestrictionsNone`).
-6. `kubectl apply -k examples/k3s-tailscale-mcp-llm`
+6. Optional OAuth 2.1 + LLM guard (exon v0.2): edit `guard-policies.yaml`
+   (issuer, audiences, models) and add it to `resources:` in
+   `kustomization.yaml`. Its `AuthPolicy` turns `mcp-read` into an OAuth 2.1
+   resource server. Its `AIGuardPolicy` caps bodies, queues and model/token
+   limits for everything routed to `llm-inference-pool`.
+7. `kubectl apply -k examples/k3s-tailscale-mcp-llm`
 
 ## Inspect live governors
 
@@ -37,4 +42,5 @@ retried.
 kubectl get exonpolicies -A
 kubectl get exonpolicy llm-inference-exon -n ai-gateway -o jsonpath='{.status.governors}'
 kubectl get httproute ai-gateway -n ai-gateway -o yaml   # Accepted / ResolvedRefs per parent
+kubectl get authpolicies,aiguardpolicies -n ai-gateway   # PROGRAMMED column; False = fails closed (503)
 ```

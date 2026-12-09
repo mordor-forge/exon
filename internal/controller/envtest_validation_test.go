@@ -177,7 +177,7 @@ func TestEnvtestCRDValidation(t *testing.T) {
 
 	// The shipped overlay must stay admissible under the tightened schema.
 	ex := filepath.Join("..", "..", "examples", "k3s-tailscale-mcp-llm")
-	for _, file := range []string{"exon-policies.yaml", "external-backends.yaml"} {
+	for _, file := range []string{"exon-policies.yaml", "external-backends.yaml", "guard-policies.yaml"} {
 		for _, doc := range readDocs(t, filepath.Join(ex, file)) {
 			u := &unstructured.Unstructured{Object: doc}
 			u.SetNamespace("default")

@@ -1,0 +1,62 @@
+# Optional OAuth 2.1 + LLM guard layer (exon v0.2). Not listed in
+# kustomization.yaml by default because it needs your IdP: set issuer,
+# jwksURL and audiences, then add `- guard-policies.yaml` to resources.
+#
+# AuthPolicy: the mcp-read rule becomes an OAuth 2.1 resource server
+# (RFC 9728 metadata, RFC 6750 challenges). Every hostname below is a
+# placeholder.
+apiVersion: exon.mordor-forge.io/v1alpha1
+kind: AuthPolicy
+metadata:
+  name: mcp-oauth
+  namespace: ai-gateway
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: ai-gateway
+      sectionName: mcp-read
+  mode: JWT
+  jwt:
+    issuer: https://idp.example.internal/realms/exon
+    audiences: ["https://mcp.example.internal"]
+    allowedAlgorithms: ["RS256", "ES256", "EdDSA"]
+    allowedTypes: ["at+jwt"]
+    # Private IdP CA (Secret in this namespace, key defaults to ca.crt):
+    # tls:
+    #   caSecretRef: {name: idp-ca}
+    protectedResourceMetadata:
+      scopesSupported: ["mcp:read"]
+  authorization:
+    - name: readers
+      requiredScopes: ["mcp:read"]
+  tenant:
+    source: Claim
+    claimName: org
+    allowedMetricTenants: ["team-a", "team-b"]
+---
+# AIGuardPolicy on the inference pool: every route that sends traffic to
+# it gets a body cap, a bounded FIFO queue and model/token limits.
+apiVersion: exon.mordor-forge.io/v1alpha1
+kind: AIGuardPolicy
+metadata:
+  name: llm-guard
+  namespace: ai-gateway
+spec:
+  targetRefs:
+    - group: exon.mordor-forge.io
+      kind: ExternalBackend
+      name: llm-inference-pool
+  maxRequestBodyBytes: 2097152
+  concurrency:
+    maxInFlight: 16
+    maxQueueDepth: 64
+    queueTimeout: 15s
+  llm:
+    allowedModels: ["qwen*", "llama*"]
+    maxOutputTokens: 8192
+    maxReasoningEffort: high
+    action: Clamp
+  onDemand:
+    enabled: true
+    retryAfterSeconds: 30

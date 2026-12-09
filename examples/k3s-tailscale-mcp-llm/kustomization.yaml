@@ -9,6 +9,8 @@ resources:
   - httproutes.yaml
   - exon-policies.yaml
   - tailscale-ingress.yaml
+  # OAuth 2.1 + LLM guard (needs your IdP; see guard-policies.yaml).
+  # - guard-policies.yaml
   # Scraping: copy one of ../observability/{vmservicescrape,servicemonitor}.yaml
   # next to this file and list it here. Kustomize's default load restrictor
   # (LoadRestrictionsRootOnly) rejects files outside this directory, so a
