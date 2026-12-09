@@ -109,26 +109,27 @@ func isEligible(r *http.Request, p *router.PolicyConfig) bool {
 
 // requestState carries per-request data through attempts.
 type requestState struct {
-	r          *http.Request
-	rule       *router.CompiledRule
-	matched    router.PathMatch
-	pol        *router.PolicyConfig
-	rm         *observability.RouteMetrics
-	tel        telemetry.TelemetryProvider
-	observe    bool // feed attempt outcomes to the governor
-	idempotent bool
-	body       []byte    // replayable body (nil when none)
-	stream     io.Reader // single-use body (nil when none or replayable)
-	hasBody    bool
-	tOn        float64 // pending rebind overhead for the next observation
-	hasTOn     bool
-	attempts   int
-	lastEP     *router.PickedEndpoint
-	traceID    [16]byte
-	parentSpan [8]byte
-	reqSpan    [8]byte
-	tracing    bool
-	truncated  bool // upstream body broke after the response was committed
+	r           *http.Request
+	rule        *router.CompiledRule
+	matched     router.PathMatch
+	pol         *router.PolicyConfig
+	rm          *observability.RouteMetrics
+	tel         telemetry.TelemetryProvider
+	observe     bool // feed attempt outcomes to the governor
+	idempotent  bool
+	body        []byte    // replayable body (nil when none)
+	stream      io.Reader // single-use body (nil when none or replayable)
+	hasBody     bool
+	tOn         float64 // pending rebind overhead for the next observation
+	hasTOn      bool
+	attempts    int
+	lastEP      *router.PickedEndpoint
+	traceID     [16]byte
+	parentSpan  [8]byte
+	reqSpan     [8]byte
+	tracing     bool
+	truncated   bool // upstream body broke after the response was committed
+	dialTimeout bool // the last transport error was a dial timeout
 }
 
 type attemptResult uint8
@@ -139,6 +140,7 @@ const (
 	resClientGone
 	resTransportErr
 	resUpstreamErr
+	resConfigErr // the backend's transport cannot be built: permanent, never retried
 )
 
 var bufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
@@ -254,8 +256,11 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 	retryTransport := pol == nil || pol.Classifier.RetryTransportErrors
 	// A dial failure is safe to retry only if the body can be replayed.
 	canReplay := !st.hasBody || st.body != nil
-	transportBudget := min(16, max(rule.Picker.Len(), maxAttempts))
-	transportFailures := 0
+	// Dial failover visits each endpoint at most once and never exceeds the
+	// request's attempt budget, so a dead single-endpoint pool is tried once
+	// and maxAttempts=1 (or a non-eligible request) never fails over.
+	transportBudget := min(rule.Picker.Len(), maxAttempts)
+	transportFailures, dialTimeouts := 0, 0
 	excludePrev := pol == nil || pol.ExcludePreviousEndpoint
 
 	var ex router.Exclusion
@@ -284,13 +289,24 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 			outcome = observability.ReqAbort
 			return
 		case resTransportErr:
-			if retryTransport && canReplay && transportFailures+1 < transportBudget {
-				transportFailures++
+			transportFailures++
+			if st.dialTimeout {
+				dialTimeouts++
+			}
+			// A dial that hung for the full dial timeout suggests a
+			// partition: after the first one allow a single further attempt
+			// rather than paying the timeout once per endpoint.
+			timeoutOK := dialTimeouts == 0 || (dialTimeouts == 1 && st.dialTimeout)
+			if retryTransport && canReplay && timeoutOK && transportFailures < transportBudget && st.attempts < maxAttempts {
 				ex.Add(ep.Index)
 				continue
 			}
 			outcome = observability.ReqErr
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
+			return
+		case resConfigErr:
+			outcome = observability.ReqErr
+			http.Error(w, "upstream misconfigured", http.StatusBadGateway)
 			return
 		default:
 			outcome = observability.ReqErr
@@ -357,7 +373,8 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 	rt, err := h.Transports.Transport(ep.Pool)
 	if err != nil {
 		h.countAttempt(st, observability.AttemptTransportErr)
-		return resTransportErr, observability.ReqErr
+		h.logger().Error("backend transport configuration invalid", "route", st.rule.Key, "backend", ep.Pool.ID, "error", err)
+		return resConfigErr, observability.ReqErr
 	}
 	out := h.outboundRequest(ctx, st, ep)
 	var spanID [8]byte
@@ -407,6 +424,7 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 		case isDialError(err):
 			// Not a service-time sample: keep ECONNREFUSED spikes out of the KM bins.
 			record(bprg.OutcomeErr, observability.AttemptTransportErr, false)
+			st.dialTimeout = isTimeout(err)
 			return resTransportErr, observability.ReqErr
 		default:
 			record(bprg.OutcomeErr, observability.AttemptErr, true)

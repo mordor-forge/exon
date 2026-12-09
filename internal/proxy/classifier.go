@@ -83,6 +83,12 @@ func isJSONRPCError(body []byte) bool {
 	return false
 }
 
+// isTimeout reports whether err is a network timeout.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // isDialError reports whether err happened while establishing the upstream
 // connection, i.e. before any request bytes could have been sent.
 func isDialError(err error) bool {
