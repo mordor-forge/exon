@@ -19,6 +19,9 @@ type ServerConfig struct {
 	ShutdownTimeout   time.Duration // graceful drain budget (default 30s)
 	ReadHeaderTimeout time.Duration // default 10s
 	IdleTimeout       time.Duration // default 120s
+	// OnDrain, when set, runs as soon as Run is told to stop and before the
+	// listeners close, e.g. to fail readiness while in-flight requests drain.
+	OnDrain func()
 }
 
 // Server runs the HTTP and HTTPS data-plane listeners.
@@ -48,10 +51,27 @@ func NewServer(cfg ServerConfig, base *Handler) *Server {
 	return &Server{cfg: cfg, handler: base, serveErrs: make(chan error, 2)}
 }
 
-// Start binds the listeners and serves in the background.
-func (s *Server) Start() error {
+// Start binds the listeners and serves in the background. If any listener
+// fails to bind, the ones already started are closed again so a failed Start
+// leaves nothing running.
+func (s *Server) Start() (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	errc := s.serveErrs
+	defer func() {
+		if err == nil {
+			return
+		}
+		if s.httpSrv != nil {
+			_ = s.httpSrv.Close()
+			// Serve may not have tracked the listener yet; release the
+			// port synchronously.
+			_ = s.httpLn.Close()
+		}
+		s.httpSrv, s.httpLn = nil, nil
+		// The closed server reports on errc; start a retried Start clean.
+		s.serveErrs = make(chan error, 2)
+	}()
 	if s.cfg.HTTPAddr != "" {
 		ln, err := net.Listen("tcp", s.cfg.HTTPAddr)
 		if err != nil {
@@ -64,7 +84,8 @@ func (s *Server) Start() error {
 		s.httpLn = ln
 		s.httpSrv = &http.Server{Handler: h, Protocols: &protos,
 			ReadHeaderTimeout: s.cfg.ReadHeaderTimeout, IdleTimeout: s.cfg.IdleTimeout}
-		go func() { s.serveErrs <- ignoreClosed(s.httpSrv.Serve(ln)) }()
+		srv := s.httpSrv
+		go func() { errc <- ignoreClosed(srv.Serve(ln)) }()
 	}
 	if s.cfg.HTTPSAddr != "" {
 		ln, err := net.Listen("tcp", s.cfg.HTTPSAddr)
@@ -86,7 +107,8 @@ func (s *Server) Start() error {
 		s.httpsLn = ln
 		s.httpsSrv = &http.Server{Handler: h, Protocols: &protos, TLSConfig: tlsCfg,
 			ReadHeaderTimeout: s.cfg.ReadHeaderTimeout, IdleTimeout: s.cfg.IdleTimeout}
-		go func() { s.serveErrs <- ignoreClosed(s.httpsSrv.Serve(tls.NewListener(ln, tlsCfg))) }()
+		srv := s.httpsSrv
+		go func() { errc <- ignoreClosed(srv.Serve(tls.NewListener(ln, tlsCfg))) }()
 	}
 	return nil
 }
@@ -138,10 +160,16 @@ func (s *Server) Run(ctx context.Context) error {
 	if err := s.Start(); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	errc := s.serveErrs
+	s.mu.Unlock()
 	var runErr error
 	select {
 	case <-ctx.Done():
-	case runErr = <-s.serveErrs:
+	case runErr = <-errc:
+	}
+	if s.cfg.OnDrain != nil {
+		s.cfg.OnDrain()
 	}
 	sctx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
 	defer cancel()

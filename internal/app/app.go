@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -73,12 +74,15 @@ func New(ctx context.Context, opts Options) *Runtime {
 	h.Logger = log
 	h.Telemetry = telemetry.NewManager(ctx)
 	h.Exporter = observability.NewExporter(observability.OTLPConfig{Endpoint: OTLPEndpointFromEnv(opts.OTLPEndpoint)}, metrics)
-	return &Runtime{
+	rt := &Runtime{
 		Opts: opts, Registry: reg, Table: table, Metrics: metrics, Telemetry: h.Telemetry,
 		Exporter: h.Exporter, Transports: transports, Handler: h, Logger: log,
-		Server: proxy.NewServer(proxy.ServerConfig{HTTPAddr: opts.HTTPAddr, HTTPSAddr: opts.HTTPSAddr,
-			ShutdownTimeout: opts.ShutdownTimeout}, h),
 	}
+	// Fail /readyz the moment shutdown starts, before the drain, so load
+	// balancers stop sending new traffic while in-flight requests finish.
+	rt.Server = proxy.NewServer(proxy.ServerConfig{HTTPAddr: opts.HTTPAddr, HTTPSAddr: opts.HTTPSAddr,
+		ShutdownTimeout: opts.ShutdownTimeout, OnDrain: func() { rt.SetReady(false) }}, h)
+	return rt
 }
 
 // Apply compiles and swaps in a new snapshot, syncing telemetry pollers and
@@ -119,30 +123,50 @@ func (rt *Runtime) AdminHandlers() (metrics, health http.Handler) {
 	return mm, hm
 }
 
-func serveAdmin(ctx context.Context, addr string, h http.Handler, errs chan<- error) *http.Server {
+// serveAdmin binds addr synchronously (so a bind failure is returned, not
+// lost) and serves h in the background, reporting later failures on errs.
+func serveAdmin(addr string, h http.Handler, errs chan<- error) (*http.Server, error) {
 	if addr == "" {
-		return nil
+		return nil, nil
 	}
-	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		errs <- err
-		return nil
+		return nil, err
 	}
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
 		}
 	}()
-	return srv
+	return srv, nil
 }
 
 // Run serves the data plane, admin endpoints and the optional exporter
-// until ctx is cancelled, then drains gracefully.
+// until ctx is cancelled, then drains gracefully. Admin listener failures
+// (at bind time or later) are returned so the process exits non-zero.
 func (rt *Runtime) Run(ctx context.Context) error {
-	errs := make(chan error, 4)
+	errs := make(chan error, 2)
 	mh, hh := rt.AdminHandlers()
-	admins := []*http.Server{serveAdmin(ctx, rt.Opts.MetricsAddr, mh, errs), serveAdmin(ctx, rt.Opts.HealthAddr, hh, errs)}
+	var admins []*http.Server
+	closeAdmins := func(ctx context.Context) {
+		for _, a := range admins {
+			_ = a.Shutdown(ctx)
+		}
+	}
+	for _, a := range []struct {
+		name, addr string
+		h          http.Handler
+	}{{"metrics", rt.Opts.MetricsAddr, mh}, {"health", rt.Opts.HealthAddr, hh}} {
+		srv, err := serveAdmin(a.addr, a.h, errs)
+		if err != nil {
+			closeAdmins(context.Background())
+			return fmt.Errorf("%s listener: %w", a.name, err)
+		}
+		if srv != nil {
+			admins = append(admins, srv)
+		}
+	}
 	var wg sync.WaitGroup
 	expCtx, cancelExp := context.WithCancel(context.Background())
 	if rt.Exporter.Enabled() {
@@ -152,10 +176,14 @@ func (rt *Runtime) Run(ctx context.Context) error {
 	}
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
+	var adminErr error
+	adminDone := make(chan struct{})
 	go func() {
+		defer close(adminDone)
 		select {
 		case err := <-errs:
 			rt.Logger.Error("admin listener failed", "error", err)
+			adminErr = fmt.Errorf("admin listener: %w", err)
 			cancelRun()
 		case <-runCtx.Done():
 		}
@@ -163,17 +191,15 @@ func (rt *Runtime) Run(ctx context.Context) error {
 	rt.Logger.Info("exon data plane starting", "http", rt.Opts.HTTPAddr, "https", rt.Opts.HTTPSAddr,
 		"metrics", rt.Opts.MetricsAddr, "health", rt.Opts.HealthAddr)
 	err := rt.Server.Run(runCtx)
-	rt.SetReady(false)
+	rt.SetReady(false) // already false via OnDrain unless Start failed
+	cancelRun()
+	<-adminDone
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for _, a := range admins {
-		if a != nil {
-			_ = a.Shutdown(sctx)
-		}
-	}
+	closeAdmins(sctx)
 	cancelExp()
 	wg.Wait()
 	rt.Telemetry.Close()
 	rt.Transports.CloseIdle()
-	return err
+	return errors.Join(err, adminErr)
 }
