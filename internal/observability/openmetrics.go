@@ -26,10 +26,21 @@ const (
 	ReqErr
 	ReqAbort
 	ReqUnavailable
+	// ReqDenied is a request refused by an AuthPolicy or AIGuardPolicy
+	// before any upstream attempt.
+	ReqDenied
 	numReqOutcomes
 )
 
-var reqOutcomeNames = [numReqOutcomes]string{"ok", "err", "abort", "unavailable"}
+var reqOutcomeNames = [numReqOutcomes]string{"ok", "err", "abort", "unavailable", "denied"}
+
+// String returns the outcome label value.
+func (o RequestOutcome) String() string {
+	if o < numReqOutcomes {
+		return reqOutcomeNames[o]
+	}
+	return "unknown"
+}
 
 // AttemptOutcome is the result of one upstream attempt.
 type AttemptOutcome uint8
@@ -62,6 +73,7 @@ type RouteMetrics struct {
 	buckets  []atomic.Uint64
 	count    atomic.Uint64
 	sumBits  atomic.Uint64
+	gc       guardCounters
 }
 
 // Request records one finished request.
@@ -114,12 +126,14 @@ type GovernorSample struct {
 
 // Registry owns every exon metric.
 type Registry struct {
-	routes     sync.Map // RouteLabels -> *RouteMetrics
-	unmatched  atomic.Uint64
-	reloadsOK  atomic.Uint64
-	reloadsErr atomic.Uint64
-	govMu      sync.RWMutex
-	govSource  func() []GovernorSample
+	routes      sync.Map // RouteLabels -> *RouteMetrics
+	unmatched   atomic.Uint64
+	reloadsOK   atomic.Uint64
+	reloadsErr  atomic.Uint64
+	govMu       sync.RWMutex
+	govSource   func() []GovernorSample
+	guardSource func() []GuardSample
+	jwks        sync.Map // issuer -> *[2]atomic.Uint64 (ok, error)
 }
 
 // NewRegistry creates an empty registry.
@@ -264,6 +278,7 @@ func (r *Registry) Collect() []Family {
 			{[]Label{{"result", "error"}}, float64(r.reloadsErr.Load())},
 		}},
 	}
+	fams = append(fams, r.collectGuards(routes)...)
 	r.govMu.RLock()
 	src := r.govSource
 	r.govMu.RUnlock()
