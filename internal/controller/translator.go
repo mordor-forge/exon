@@ -27,6 +27,7 @@ import (
 	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	"github.com/mordor-forge/exon/api/v1alpha1"
+	"github.com/mordor-forge/exon/internal/credpool"
 	"github.com/mordor-forge/exon/internal/router"
 )
 
@@ -76,6 +77,8 @@ type Inputs struct {
 	ExternalBackends []v1alpha1.ExternalBackend
 	AuthPolicies     []v1alpha1.AuthPolicy
 	AIGuardPolicies  []v1alpha1.AIGuardPolicy
+	// ModelRouterPolicies attach model routing to HTTPRoutes.
+	ModelRouterPolicies []v1alpha1.ModelRouterPolicy
 	// Secrets reads referenced Secrets (uncached in production so unrelated
 	// cluster Secrets are never held in memory).
 	Secrets client.Reader
@@ -98,6 +101,8 @@ type Result struct {
 	ExternalBackends map[types.NamespacedName][]metav1.Condition
 	AuthPolicies     map[types.NamespacedName][]metav1.Condition
 	AIGuardPolicies  map[types.NamespacedName][]metav1.Condition
+	// ModelRouterPolicies holds the desired ModelRouterPolicy conditions.
+	ModelRouterPolicies map[types.NamespacedName][]metav1.Condition
 	// PolicyRules maps "<ns>/<name>" of each accepted ExonPolicy to the
 	// rule keys it governs.
 	PolicyRules map[string][]string
@@ -118,6 +123,10 @@ type Translator struct {
 	lkgAuth  map[string]string // ExonPolicy MetricsAPI credentials
 	// lkgAuthCA keeps AuthPolicy JWKS CA bundles across Secret outages.
 	lkgAuthCA map[string][]byte
+	// lkgCred keeps credential pool Secret values per (backend, secret,
+	// key), so one rotated or missing Secret never takes a slot down
+	// while its last-known-good value exists.
+	lkgCred map[string][]byte
 }
 
 // NewTranslator returns a Translator for controllerName.
@@ -127,7 +136,7 @@ func NewTranslator(controllerName, className string, addresses []string) *Transl
 	}
 	return &Translator{ControllerName: controllerName, GatewayClassName: className, Addresses: addresses,
 		lkgPools: map[string]*router.BackendPool{}, lkgCerts: map[string]router.TLSCert{}, lkgAuth: map[string]string{},
-		lkgAuthCA: map[string][]byte{}}
+		lkgAuthCA: map[string][]byte{}, lkgCred: map[string][]byte{}}
 }
 
 func nn(ns, name string) types.NamespacedName { return types.NamespacedName{Namespace: ns, Name: name} }
@@ -166,12 +175,16 @@ type translation struct {
 	slices      map[types.NamespacedName][]*discoveryv1.EndpointSlice
 	extbs       map[types.NamespacedName]*v1alpha1.ExternalBackend
 	extbPools   map[types.NamespacedName]string // pool ID, "" when unusable
+	extbHosts   map[types.NamespacedName]string // default upstream Host of single-endpoint ExternalBackends
+	liveCred    map[string]bool                 // lkgCred keys referenced by this snapshot
+	credNotes   map[string][]string             // backend ID -> last-known-good credential notes
 	routesByNN  map[types.NamespacedName]*gatewayv1.HTTPRoute
 	listeners   map[types.NamespacedName][]*listenerState
 	ourGateways []*gatewayv1.Gateway
 	secretErrs  map[types.NamespacedName]error
 	liveAuth    map[string]bool // lkgAuth keys referenced by this snapshot
 	gates       *gateSel
+	models      *modelSel
 }
 
 // Translate builds the snapshot and every desired status from in.
@@ -188,30 +201,38 @@ func (t *Translator) Translate(ctx context.Context, in *Inputs) *Result {
 	if t.lkgAuthCA == nil {
 		t.lkgAuthCA = map[string][]byte{}
 	}
+	if t.lkgCred == nil {
+		t.lkgCred = map[string][]byte{}
+	}
 	tr := &translation{
 		t: t, ctx: ctx, in: in,
 		res: &Result{
-			IR:                &router.SnapshotIR{Backends: map[string]*router.BackendPool{}},
-			GatewayClasses:    map[string][]metav1.Condition{},
-			Gateways:          map[types.NamespacedName]*GatewayStatus{},
-			Routes:            map[types.NamespacedName][]gatewayv1.RouteParentStatus{},
-			Policies:          map[types.NamespacedName][]metav1.Condition{},
-			ExternalBackends:  map[types.NamespacedName][]metav1.Condition{},
-			AuthPolicies:      map[types.NamespacedName][]metav1.Condition{},
-			AIGuardPolicies:   map[types.NamespacedName][]metav1.Condition{},
-			PolicyRules:       map[string][]string{},
-			ReferencedSecrets: map[types.NamespacedName]struct{}{},
+			IR:                  &router.SnapshotIR{Backends: map[string]*router.BackendPool{}},
+			GatewayClasses:      map[string][]metav1.Condition{},
+			Gateways:            map[types.NamespacedName]*GatewayStatus{},
+			Routes:              map[types.NamespacedName][]gatewayv1.RouteParentStatus{},
+			Policies:            map[types.NamespacedName][]metav1.Condition{},
+			ExternalBackends:    map[types.NamespacedName][]metav1.Condition{},
+			AuthPolicies:        map[types.NamespacedName][]metav1.Condition{},
+			AIGuardPolicies:     map[types.NamespacedName][]metav1.Condition{},
+			ModelRouterPolicies: map[types.NamespacedName][]metav1.Condition{},
+			PolicyRules:         map[string][]string{},
+			ReferencedSecrets:   map[types.NamespacedName]struct{}{},
 		},
 		namespaces: map[string]*corev1.Namespace{},
 		services:   map[types.NamespacedName]*corev1.Service{},
 		slices:     map[types.NamespacedName][]*discoveryv1.EndpointSlice{},
 		extbs:      map[types.NamespacedName]*v1alpha1.ExternalBackend{},
 		extbPools:  map[types.NamespacedName]string{},
+		extbHosts:  map[types.NamespacedName]string{},
+		liveCred:   map[string]bool{},
+		credNotes:  map[string][]string{},
 		routesByNN: map[types.NamespacedName]*gatewayv1.HTTPRoute{},
 		listeners:  map[types.NamespacedName][]*listenerState{},
 		secretErrs: map[types.NamespacedName]error{},
 		liveAuth:   map[string]bool{},
 		gates:      &gateSel{},
+		models:     &modelSel{},
 	}
 	for i := range in.Namespaces {
 		tr.namespaces[in.Namespaces[i].Name] = &in.Namespaces[i]
@@ -238,10 +259,12 @@ func (t *Translator) Translate(ctx context.Context, in *Inputs) *Result {
 	policies, owners, conflicted := tr.policies()
 	tr.authPolicies()
 	tr.guardPolicies()
+	tr.modelRouterPolicies()
 	tr.routes(policies, owners)
 	tr.policyStatus(policies, conflicted)
 	tr.authPolicyStatus()
 	tr.guardPolicyStatus()
+	tr.modelRouterPolicyStatus()
 	tr.gatewayStatus()
 	return tr.res
 }
@@ -541,6 +564,9 @@ func (tr *translation) externalBackends() {
 		live[id] = true
 		pool, specErr, refErr := tr.buildExternal(eb, id)
 		gen := eb.Generation
+		if specErr == nil {
+			tr.extbHosts[k] = defaultExternalHost(eb)
+		}
 		switch {
 		case specErr != nil:
 			tr.res.ExternalBackends[k] = []metav1.Condition{
@@ -563,9 +589,15 @@ func (tr *translation) externalBackends() {
 			tr.t.lkgPools[id] = pool
 			tr.res.IR.Backends[id] = pool
 			tr.extbPools[k] = id
+			refs := newCond(condResolvedRefs, true, reasonResolvedRefs, "", gen)
+			if msg := credPoolIssues(pool.CredentialPool, tr.credNotes[id]); msg != "" {
+				// Healthy sibling slots keep serving; only the named slots
+				// are unavailable (or run on last-known-good values).
+				refs = newCond(condResolvedRefs, false, reasonInvalidSecretRef, msg, gen)
+			}
 			tr.res.ExternalBackends[k] = []metav1.Condition{
 				newCond(condAccepted, true, reasonAccepted, "", gen),
-				newCond(condResolvedRefs, true, reasonResolvedRefs, "", gen),
+				refs,
 			}
 		}
 	}
@@ -573,6 +605,70 @@ func (tr *translation) externalBackends() {
 		if !live[id] {
 			delete(tr.t.lkgPools, id)
 		}
+	}
+	for key := range tr.t.lkgCred {
+		if !tr.liveCred[key] {
+			delete(tr.t.lkgCred, key)
+		}
+	}
+}
+
+// defaultExternalHost is the upstream Host a ModelRouterPolicy target sends
+// to an ExternalBackend without hostOverride: tls.serverName when set, else
+// the host of its single endpoint ("" with several endpoints).
+func defaultExternalHost(eb *v1alpha1.ExternalBackend) string {
+	if eb.Spec.TLS != nil && eb.Spec.TLS.ServerName != "" {
+		return eb.Spec.TLS.ServerName
+	}
+	if len(eb.Spec.Endpoints) != 1 {
+		return ""
+	}
+	u, err := url.Parse(eb.Spec.Endpoints[0].URL)
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
+// credPoolIssues summarizes unresolved credential slots (secret-free) for
+// the ExternalBackend ResolvedRefs condition; "" when every slot resolved.
+func credPoolIssues(cfg *credpool.Config, notes []string) string {
+	if cfg == nil || (len(cfg.SlotErrors) == 0 && len(notes) == 0) {
+		return ""
+	}
+	parts := make([]string, 0, len(cfg.SlotErrors)+len(notes))
+	for _, e := range cfg.SlotErrors {
+		parts = append(parts, fmt.Sprintf("slot %s: %s", e.Slot, e.Reason))
+	}
+	parts = append(parts, notes...)
+	msg := "credentialPool: " + strings.Join(parts, "; ")
+	if cfg.Usable() == 0 {
+		msg += " (no usable slot: requests fail closed with 503)"
+	}
+	return msg
+}
+
+// credResolver resolves credential pool Secret references of backend id in
+// namespace ns. A Secret that disappears or becomes unreadable keeps its
+// last-known-good value (reported as a slot issue); without one the slot
+// is unavailable while its siblings keep serving.
+func (tr *translation) credResolver(ns, id string, notes *[]string) credpool.Resolver {
+	return func(ref credpool.SecretRef) ([]byte, error) {
+		if ref.Value != "" || ref.ValueEnv != "" || ref.ValueFile != "" {
+			return nil, errors.New("inline value, valueEnv and valueFile are only supported in standalone mode")
+		}
+		key := id + "|" + ref.Name + "|" + ref.Key
+		tr.liveCred[key] = true
+		v, err := tr.secretValue(ns, ref.Name, ref.Key)
+		if err == nil {
+			tr.t.lkgCred[key] = v
+			return v, nil
+		}
+		if lkg, ok := tr.t.lkgCred[key]; ok {
+			*notes = append(*notes, fmt.Sprintf("%s (using last-known-good value)", err))
+			return lkg, nil
+		}
+		return nil, err
 	}
 }
 
@@ -634,6 +730,21 @@ func (tr *translation) buildExternal(eb *v1alpha1.ExternalBackend, id string) (p
 		pool.AuthHeaders = append(pool.AuthHeaders, router.AuthHeader{
 			Name: ah.Header, Value: ah.Prefix + strings.TrimRight(string(v), "\r\n"),
 		})
+	}
+	if cp := eb.Spec.CredentialPool; cp != nil {
+		var spec credpool.PoolSpec
+		if err := specInto(cp, &spec); err != nil {
+			return nil, fmt.Errorf("credentialPool: %w", err), nil
+		}
+		var notes []string
+		cfg, err := spec.Build(id, credpool.BuildOptions{Resolve: tr.credResolver(eb.Namespace, id, &notes)})
+		if err != nil {
+			return nil, fmt.Errorf("credentialPool: %w", err), nil
+		}
+		// Values served from last-known-good copies keep their slot usable
+		// but must surface as ResolvedRefs=False.
+		tr.credNotes[id] = notes
+		pool.CredentialPool = cfg
 	}
 	return pool, nil, refErr
 }
@@ -1252,6 +1363,7 @@ func (tr *translation) routeRules(rt *gatewayv1.HTTPRoute, hostSets []protoHosts
 			ps.rules = append(ps.rules, rr.Key)
 		}
 		tr.attachGates(&rr, rt.Namespace, rt.Name, section, targets, gws)
+		tr.attachModelRouter(&rr, rt.Namespace, rt.Name, section)
 		for _, hs := range hostSets {
 			e := rr
 			e.Protocols = hs.protos

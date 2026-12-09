@@ -203,3 +203,57 @@ func TestRBACCoversCRDs(t *testing.T) {
 		t.Fatalf("found %d CRDs, want >= 4", n)
 	}
 }
+
+// TestRBACSecretsReadOnly enforces that no shipped Role or ClusterRole
+// grants write access to Secrets: credential pools refresh OAuth2 tokens
+// in memory and only ever read Secrets (get/list/watch).
+func TestRBACSecretsReadOnly(t *testing.T) {
+	var files []string
+	for _, dir := range []string{"../../config", "../../examples"} {
+		err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && (strings.HasSuffix(p, ".yaml") || strings.HasSuffix(p, ".yml")) {
+				files = append(files, p)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	readOnly := map[string]bool{"get": true, "list": true, "watch": true}
+	roles := 0
+	for _, f := range files {
+		for _, doc := range readDocs(t, f) {
+			if k := doc["kind"]; k != "Role" && k != "ClusterRole" {
+				continue
+			}
+			roles++
+			rules, _ := doc["rules"].([]any)
+			for _, r := range rules {
+				rm, _ := r.(map[string]any)
+				groups, _ := rm["apiGroups"].([]any)
+				core := false
+				for _, g := range groups {
+					core = core || g == "" || g == "*"
+				}
+				res, _ := rm["resources"].([]any)
+				secrets := false
+				for _, x := range res {
+					secrets = secrets || x == "secrets" || x == "*"
+				}
+				if !core || !secrets {
+					continue
+				}
+				verbs, _ := rm["verbs"].([]any)
+				for _, v := range verbs {
+					if s, _ := v.(string); !readOnly[s] {
+						t.Errorf("%s: %s grants %q on secrets", f, doc["kind"], s)
+					}
+				}
+			}
+		}
+	}
+	if roles == 0 {
+		t.Fatal("no Role or ClusterRole found under config/")
+	}
+}

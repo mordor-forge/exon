@@ -139,7 +139,8 @@ func newHarness(t *testing.T, objs ...client.Object) *harness {
 	t.Helper()
 	c := fake.NewClientBuilder().WithScheme(NewScheme()).WithObjects(objs...).
 		WithStatusSubresource(&gatewayv1.GatewayClass{}, &gatewayv1.Gateway{}, &gatewayv1.HTTPRoute{},
-			&v1alpha1.ExonPolicy{}, &v1alpha1.ExternalBackend{}, &v1alpha1.AuthPolicy{}, &v1alpha1.AIGuardPolicy{}).Build()
+			&v1alpha1.ExonPolicy{}, &v1alpha1.ExternalBackend{}, &v1alpha1.AuthPolicy{}, &v1alpha1.AIGuardPolicy{},
+			&v1alpha1.ModelRouterPolicy{}).Build()
 	table := router.NewTable(bprg.NewPartitionedRegistry(0))
 	rec := &GatewayReconciler{
 		Client: c, APIReader: c, Translator: NewTranslator("", "exon", []string{"192.0.2.10"}),

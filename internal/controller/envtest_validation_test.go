@@ -105,6 +105,34 @@ func TestEnvtestCRDValidation(t *testing.T) {
 		return p
 	}
 	i32 := func(v int32) *int32 { return &v }
+	sel := func(name, key string) v1alpha1.SecretKeySelector {
+		return v1alpha1.SecretKeySelector{Name: name, Key: key}
+	}
+	selp := func(name, key string) *v1alpha1.SecretKeySelector { s := sel(name, key); return &s }
+	staticSlot := func(name string) v1alpha1.CredentialSlotSpec {
+		return v1alpha1.CredentialSlotSpec{Name: name, Type: "StaticHeader",
+			StaticHeader: &v1alpha1.AuthHeader{Header: "Authorization", Prefix: "Bearer ", SecretKeyRef: sel("llm", name)}}
+	}
+	pool := func(slots ...v1alpha1.CredentialSlotSpec) func(*v1alpha1.ExternalBackendSpec) {
+		return func(s *v1alpha1.ExternalBackendSpec) { s.CredentialPool = &v1alpha1.CredentialPoolSpec{Slots: slots} }
+	}
+	mr := func(mut func(*v1alpha1.ModelRouterPolicySpec)) *v1alpha1.ModelRouterPolicy {
+		n++
+		p := &v1alpha1.ModelRouterPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: fmt.Sprintf("mr%d", n)},
+			Spec: v1alpha1.ModelRouterPolicySpec{
+				TargetRefs: []v1alpha1.ModelRouterTargetReference{{Group: gwGroup, Kind: "HTTPRoute", Name: "chat"}},
+				Routes: []v1alpha1.ModelRouteRuleSpec{{
+					Name:  "gpt",
+					Match: v1alpha1.ModelMatchSpec{Model: "gpt-*"},
+					Targets: []v1alpha1.ModelTargetSpec{{Provider: "openai-compatible",
+						BackendRef: v1alpha1.ModelBackendRef{Group: "exon.mordor-forge.io", Kind: "ExternalBackend", Name: "llm"}}},
+				}},
+			},
+		}
+		mut(&p.Spec)
+		return p
+	}
 
 	valid := []struct {
 		name string
@@ -168,6 +196,58 @@ func TestEnvtestCRDValidation(t *testing.T) {
 		{"aiguard external backend target", gp(func(s *v1alpha1.AIGuardPolicySpec) {
 			s.TargetRefs = []v1alpha1.PolicyTargetReference{{Group: "exon.mordor-forge.io", Kind: "ExternalBackend", Name: "llm"}}
 		})},
+		{"credential pool with every slot type", eb(func(s *v1alpha1.ExternalBackendSpec) {
+			s.CredentialPool = &v1alpha1.CredentialPoolSpec{
+				MaxFailoverAttempts: i32(2), MaxFailoverBodyBytes: i64(1 << 20),
+				DefaultCooldown: "30s", MaxCooldown: "1h",
+				Slots: []v1alpha1.CredentialSlotSpec{
+					{Name: "byok-team-a", Type: "StaticHeader", Tier: "BYOK", Tenants: []string{"team-a"},
+						CooldownOnStatus: []int32{429, 529},
+						ExtraHeaders:     []v1alpha1.StaticHeaderValue{{Name: "X-Org", Value: "team-a"}},
+						StaticHeader:     &v1alpha1.AuthHeader{Header: "Authorization", Prefix: "Bearer ", SecretKeyRef: sel("llm", "team-a")}},
+					{Name: "subscription", Type: "OAuth2Refresh", Tier: "Subscription",
+						OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+							TokenURL: "https://idp.example.internal/oauth/token", ClientID: "exon",
+							AuthStyle: "PublicClient", RefreshTokenSecretKeyRef: sel("llm-oauth", "refresh"),
+							Scopes: []string{"inference"}, RefreshSkew: "2m",
+						}},
+					{Name: "service", Type: "OAuth2ClientCredentials", Tier: "Service",
+						OAuth2ClientCredentials: &v1alpha1.OAuth2ClientCredentialsSpec{
+							TokenURL: "https://idp.example.internal/oauth/token", ClientID: "exon-svc",
+							ClientSecretRef: sel("llm-oauth", "client-secret"), Audience: "https://llm.example.internal",
+						}},
+					{Name: "rotated", Type: "SecretToken",
+						SecretToken: &v1alpha1.SecretTokenSpec{
+							AccessTokenSecretKeyRef: selp("llm-rotated", "access"),
+							ExpiresAtSecretKeyRef:   selp("llm-rotated", "expires-at"), ClockSkew: "30s",
+						}},
+				},
+			}
+		})},
+		{"model router full", mr(func(s *v1alpha1.ModelRouterPolicySpec) {
+			s.TargetRefs[0].SectionName = str("rule-a")
+			s.ModelsEndpoint = &v1alpha1.ModelsEndpointSpec{Path: "/v1/models"}
+			s.MaxInspectBodyBytes, s.MaxTargetFailovers = i64(1<<20), i32(2)
+			s.FailoverOnStatus = []int32{429, 503}
+			s.Routes = append(s.Routes,
+				v1alpha1.ModelRouteRuleSpec{
+					Name:             "claude",
+					Match:            v1alpha1.ModelMatchSpec{Model: "claude-*", Tenants: []string{"team-a"}, Paths: []string{"/v1/chat/completions"}},
+					AdvertisedModels: []v1alpha1.AdvertisedModelSpec{{ID: "claude-x", OwnedBy: "vendor"}},
+					Targets: []v1alpha1.ModelTargetSpec{{
+						Provider: "messages-api", Protocol: "OpenAIChatToAnthropic", RewriteModel: "claude-x-latest",
+						DefaultMaxTokens: i32(4096), ExtraHeaders: []v1alpha1.StaticHeaderValue{{Name: "X-Api-Version", Value: "1"}},
+						BackendRef: v1alpha1.ModelBackendRef{Group: "exon.mordor-forge.io", Kind: "ExternalBackend", Name: "messages"},
+					}, {
+						Provider: "local", BackendRef: v1alpha1.ModelBackendRef{Kind: "Service", Name: "vllm", Namespace: "models", Port: i32(8000)},
+					}},
+				},
+				v1alpha1.ModelRouteRuleSpec{
+					Name: "fallback", Match: v1alpha1.ModelMatchSpec{Default: true},
+					Targets: []v1alpha1.ModelTargetSpec{{Provider: "gemini", Protocol: "OpenAIChatToGemini",
+						BackendRef: v1alpha1.ModelBackendRef{Group: "exon.mordor-forge.io", Kind: "ExternalBackend", Name: "gemini"}}},
+				})
+		})},
 	}
 	for _, tc := range valid {
 		if err := c.Create(ctx, tc.obj); err != nil {
@@ -177,8 +257,12 @@ func TestEnvtestCRDValidation(t *testing.T) {
 
 	// The shipped overlay must stay admissible under the tightened schema.
 	ex := filepath.Join("..", "..", "examples", "k3s-tailscale-mcp-llm")
-	for _, file := range []string{"exon-policies.yaml", "external-backends.yaml", "guard-policies.yaml"} {
-		for _, doc := range readDocs(t, filepath.Join(ex, file)) {
+	byok := filepath.Join("..", "..", "examples", "multi-provider-byok")
+	for _, file := range []string{
+		filepath.Join(ex, "exon-policies.yaml"), filepath.Join(ex, "external-backends.yaml"), filepath.Join(ex, "guard-policies.yaml"),
+		filepath.Join(byok, "external-backends.yaml"), filepath.Join(byok, "model-router-policy.yaml"),
+	} {
+		for _, doc := range readDocs(t, file) {
 			u := &unstructured.Unstructured{Object: doc}
 			u.SetNamespace("default")
 			if err := c.Create(ctx, u); err != nil {
@@ -280,6 +364,67 @@ func TestEnvtestCRDValidation(t *testing.T) {
 		{"aiguard zero ms queueTimeout", "queueTimeout must be > 0", gp(func(s *v1alpha1.AIGuardPolicySpec) {
 			s.Concurrency = &v1alpha1.ConcurrencyGuardSpec{MaxInFlight: 1, QueueTimeout: "0ms"}
 		})},
+		{"credential pool duplicate slot names", "credential slot names must be unique", eb(pool(staticSlot("a"), staticSlot("a")))},
+		{"credential pool without slots", "slots", eb(pool())},
+		{"credential slot type mismatch", "exactly the block matching its type", eb(func(s *v1alpha1.ExternalBackendSpec) {
+			sl := staticSlot("a")
+			sl.OAuth2Refresh = &v1alpha1.OAuth2RefreshSpec{TokenURL: "https://idp.example.internal/token", ClientID: "c",
+				AuthStyle: "PublicClient", RefreshTokenSecretKeyRef: sel("llm", "refresh")}
+			pool(sl)(s)
+		})},
+		{"credential slot type without block", "exactly the block matching its type", eb(pool(v1alpha1.CredentialSlotSpec{Name: "a", Type: "SecretToken"}))},
+		{"credential slot bad name", "name", eb(pool(staticSlot("bad name")))},
+		{"credential slot bad tier", "tier", eb(func(s *v1alpha1.ExternalBackendSpec) {
+			sl := staticSlot("a")
+			sl.Tier = "Free"
+			pool(sl)(s)
+		})},
+		{"credential slot cooldown status 200", "cooldownOnStatus", eb(func(s *v1alpha1.ExternalBackendSpec) {
+			sl := staticSlot("a")
+			sl.CooldownOnStatus = []int32{200}
+			pool(sl)(s)
+		})},
+		{"credential pool maxFailoverAttempts 5", "maxFailoverAttempts", eb(func(s *v1alpha1.ExternalBackendSpec) {
+			pool(staticSlot("a"))(s)
+			s.CredentialPool.MaxFailoverAttempts = i32(5)
+		})},
+		{"oauth2 public client with secret", "PublicClient must not set clientSecretRef", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "OAuth2Refresh", OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+				TokenURL: "https://idp.example.internal/token", ClientID: "c", AuthStyle: "PublicClient",
+				ClientSecretRef: selp("llm", "secret"), RefreshTokenSecretKeyRef: sel("llm", "refresh")}}))},
+		{"oauth2 without client id", "clientID or clientIDSecretKeyRef is required", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "OAuth2Refresh", OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+				TokenURL: "https://idp.example.internal/token", AuthStyle: "PublicClient", RefreshTokenSecretKeyRef: sel("llm", "refresh")}}))},
+		{"oauth2 tokenURL not http", "tokenURL", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "OAuth2Refresh", OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+				TokenURL: "file:///etc/token", ClientID: "c", AuthStyle: "PublicClient", RefreshTokenSecretKeyRef: sel("llm", "refresh")}}))},
+		{"secret token without access token", "accessTokenSecretKeyRef is required", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "SecretToken", SecretToken: &v1alpha1.SecretTokenSpec{}}))},
+		{"model router bad protocol", "protocol", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.Routes[0].Targets[0].Protocol = "OpenAIToCobol" })},
+		{"model router no routes", "routes", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.Routes = nil })},
+		{"model router no targets", "targets", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.Routes[0].Targets = nil })},
+		{"model router bad provider", "provider", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.Routes[0].Targets[0].Provider = "bad provider" })},
+		{"model router bad route name", "name", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.Routes[0].Name = "bad name" })},
+		{"model router duplicate route names", "route names must be unique", mr(func(s *v1alpha1.ModelRouterPolicySpec) {
+			s.Routes = append(s.Routes, s.Routes[0])
+		})},
+		{"model router match model and default", "exactly one of model or default", mr(func(s *v1alpha1.ModelRouterPolicySpec) {
+			s.Routes[0].Match.Default = true
+		})},
+		{"model router empty match", "exactly one of model or default", mr(func(s *v1alpha1.ModelRouterPolicySpec) {
+			s.Routes[0].Match = v1alpha1.ModelMatchSpec{}
+		})},
+		{"model router service without port", "port is required when kind is Service", mr(func(s *v1alpha1.ModelRouterPolicySpec) {
+			s.Routes[0].Targets[0].BackendRef = v1alpha1.ModelBackendRef{Kind: "Service", Name: "vllm"}
+		})},
+		{"model router external backend wrong group", "ExternalBackend requires group", mr(func(s *v1alpha1.ModelRouterPolicySpec) {
+			s.Routes[0].Targets[0].BackendRef.Group = "example.internal"
+		})},
+		{"model router service target ref", "kind", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.TargetRefs[0].Kind = "Service" })},
+		{"model router failover status 302", "failoverOnStatus", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.FailoverOnStatus = []int32{302} })},
+		{"model router maxTargetFailovers 5", "maxTargetFailovers", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.MaxTargetFailovers = i32(5) })},
+		{"model router inspect body below 1KiB", "maxInspectBodyBytes", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.MaxInspectBodyBytes = i64(512) })},
+		{"model router bad pathOverride", "pathOverride", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.Routes[0].Targets[0].PathOverride = "v1/x" })},
 	}
 	// An explicit empty tenant allow-list ([] = "clear the base list")
 	// must survive admission and decoding; nil (unset) must stay nil.
