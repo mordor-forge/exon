@@ -16,7 +16,8 @@ import (
 func runBench(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	fs.SetOutput(out)
-	seeds := fs.Int("seeds", 24, "paired CRN seeds per regime and policy")
+	seeds := fs.Int("seeds", 24, "paired CRN seeds per regime and policy for R1..R11")
+	advSeeds := fs.Int("adv-seeds", 0, "seeds for Adv1..Adv7 (0 = seeds/2, canonical 12)")
 	regimes := fs.String("regimes", "all", "comma-separated regimes (R1..R11, Adv1..Adv7) or all")
 	adversarial := fs.Bool("adversarial", false, "include the adversarial workloads Adv1..Adv7")
 	format := fs.String("format", "md", "output format: md|json")
@@ -33,10 +34,13 @@ func runBench(args []string, out, errOut io.Writer) error {
 	if *seeds < 2 {
 		return usageError{"--seeds must be >= 2 (paired statistics)"}
 	}
+	if *advSeeds != 0 && *advSeeds < 2 {
+		return usageError{"--adv-seeds must be 0 or >= 2 (paired statistics)"}
+	}
 	if *format != "md" && *format != "json" {
 		return usageError{"--format must be md or json"}
 	}
-	opts := sim.Options{Seeds: *seeds, BaseSeed: *baseSeed, Adversarial: *adversarial, Workers: *workers}
+	opts := sim.Options{Seeds: *seeds, AdvSeeds: *advSeeds, BaseSeed: *baseSeed, Adversarial: *adversarial, Workers: *workers}
 	if r := strings.TrimSpace(*regimes); r != "" && r != "all" {
 		opts.Only = splitList(r)
 	}
@@ -113,8 +117,8 @@ func splitList(s string) []string {
 
 func printBenchMD(w *ew, rep *sim.Report, elapsed time.Duration) {
 	w.f("# exon SOTA simulation benchmark\n\n")
-	w.f("Paired CRN M/G/1xK DES, K=%d, %d seeds, base seed %d, %s wall time.\n\n",
-		rep.K, rep.Seeds, rep.BaseSeed, elapsed.Round(time.Millisecond))
+	w.f("Paired CRN M/G/1xK DES, K=%d, %d seeds (R1..R11) / %d seeds (Adv1..Adv7), base seed %d, %s wall time.\n\n",
+		rep.K, rep.Seeds, rep.AdvSeeds, rep.BaseSeed, elapsed.Round(time.Millisecond))
 	w.f("| Regime | Result | exon-BPRG G_ec/s | NoReset G_ec/s | mu_ec | rho_eff | modal mode |\n")
 	w.f("|---|---|---:|---:|---:|---:|---|\n")
 	for _, r := range rep.Regimes {
@@ -159,7 +163,7 @@ func printBenchMD(w *ew, rep *sim.Report, elapsed time.Duration) {
 			w.f("| Baseline | mean diff | 95%% CI | paired t p | Wilcoxon p | seeds won |\n|---|---:|---|---:|---:|---:|\n")
 			for _, c := range r.Comparisons {
 				w.f("| %s | %+.3f | [%+.3f, %+.3f] | %.2g | %.2g | %d/%d |\n",
-					c.Against, c.MeanDiff, c.CILow, c.CIHigh, c.TTestP, c.WilcoxonP, c.Wins, rep.Seeds)
+					c.Against, c.MeanDiff, c.CILow, c.CIHigh, c.TTestP, c.WilcoxonP, c.Wins, r.Seeds)
 			}
 		}
 	}

@@ -2,7 +2,6 @@ package sim
 
 import (
 	"math"
-	"math/bits"
 	"sort"
 
 	"github.com/mordor-forge/exon/pkg/bprg"
@@ -10,6 +9,14 @@ import (
 
 // MaxAttempts is the per-request attempt cap shared by every policy.
 const MaxAttempts = 16
+
+// Shared baseline cadence (canonical): estimators activate after
+// warmupCompleted completed (ok/err) observations and refresh every
+// updateEvery observations after that.
+const (
+	warmupCompleted = 50
+	updateEvery     = 16
+)
 
 func quantile(xs []float64, q float64) float64 {
 	if len(xs) == 0 {
@@ -21,45 +28,91 @@ func quantile(xs []float64, q float64) float64 {
 	return s[min(max(i, 0), len(s)-1)]
 }
 
-// pickUniform maps u to the n-th non-excluded replica.
-func pickUniform(k int, excluded uint64, u float64) int {
-	all := uint64(1)<<k - 1
-	allowed := all &^ excluded
-	if allowed == 0 {
-		allowed = all
-	}
-	n := bits.OnesCount64(allowed)
-	target := min(int(u*float64(n)), n-1)
-	for i := 0; i < k; i++ {
-		if allowed&(1<<i) != 0 {
-			if target == 0 {
-				return i
-			}
-			target--
-		}
-	}
-	return 0
-}
+// pickUniform maps u to one of k replicas.
+func pickUniform(k int, u float64) int { return min(int(u*float64(k)), k-1) }
 
-// window is a ring of recent attempt latencies with a censoring flag.
-type window struct {
-	v   []float64
-	c   []bool
+// kmWindow is a ring of the last W attempt durations with an observed
+// (completed) / censored (aborted) flag, plus a discrete Kaplan-Meier
+// quantile.
+type kmWindow struct {
+	d   []float64
+	obs []bool
 	pos int
 	n   int
+	idx []int
 }
 
-func newWindow(size int) *window { return &window{v: make([]float64, size), c: make([]bool, size)} }
+func newKMWindow(w int) *kmWindow {
+	return &kmWindow{d: make([]float64, w), obs: make([]bool, w), idx: make([]int, 0, w)}
+}
 
-func (w *window) add(x float64, censored bool) {
-	w.v[w.pos], w.c[w.pos] = x, censored
-	w.pos = (w.pos + 1) % len(w.v)
-	if w.n < len(w.v) {
+func (w *kmWindow) add(d float64, observed bool) {
+	w.d[w.pos], w.obs[w.pos] = d, observed
+	w.pos = (w.pos + 1) % len(w.d)
+	if w.n < len(w.d) {
 		w.n++
 	}
 }
 
-func (w *window) values() []float64 { return w.v[:w.n] }
+// Quantile returns the smallest duration at which the discrete KM
+// completion CDF reaches q, treating aborts as right-censored. Entries are
+// sorted by (d, observed before censored), so a completion tied with an
+// abort counts the abort as still at risk. It returns +Inf when censoring
+// keeps the KM CDF below q.
+func (w *kmWindow) Quantile(q float64) float64 {
+	w.idx = w.idx[:0]
+	for i := 0; i < w.n; i++ {
+		w.idx = append(w.idx, i)
+	}
+	sort.Slice(w.idx, func(a, b int) bool {
+		ia, ib := w.idx[a], w.idx[b]
+		if w.d[ia] != w.d[ib] {
+			return w.d[ia] < w.d[ib]
+		}
+		return w.obs[ia] && !w.obs[ib]
+	})
+	surv, atRisk := 1.0, float64(w.n)
+	for _, i := range w.idx {
+		if w.obs[i] {
+			surv *= 1 - 1/atRisk
+			if 1-surv >= q-1e-12 {
+				return w.d[i]
+			}
+		}
+		atRisk--
+	}
+	return math.Inf(1)
+}
+
+// kmEstimator is the shared warmup/update cadence around a kmWindow.
+type kmEstimator struct {
+	win       *kmWindow
+	q         float64
+	completed int
+	since     int
+	warm      bool
+	est       float64 // +Inf until warm (or while censoring hides the quantile)
+}
+
+func newKMEstimator(w int, q float64) kmEstimator {
+	return kmEstimator{win: newKMWindow(w), q: q, est: math.Inf(1)}
+}
+
+func (e *kmEstimator) observe(ev AttemptEvent) {
+	done := ev.Outcome != Abort
+	e.win.add(ev.Elapsed, done)
+	if done {
+		e.completed++
+	}
+	if e.completed < warmupCompleted {
+		return
+	}
+	e.since++
+	if !e.warm || e.since >= updateEvery {
+		e.est = e.win.Quantile(e.q)
+		e.since, e.warm = 0, true
+	}
+}
 
 // --- NoReset ------------------------------------------------------------------
 
@@ -68,17 +121,13 @@ type basePolicy struct {
 }
 
 func (basePolicy) Timeout(float64, int) (float64, bool) { return 0, false }
-func (basePolicy) AllowRetry(float64) bool              { return true }
-func (basePolicy) Hedge(float64) (float64, bool)        { return 0, false }
-func (b basePolicy) Pick(_ float64, ex uint64, u float64) int {
-	return pickUniform(b.k, ex, u)
-}
-func (basePolicy) Observe(AttemptEvent)       {}
-func (basePolicy) Telemetry(float64, float64) {}
-func (basePolicy) MaxAttempts() int           { return MaxAttempts }
-func (basePolicy) FinalMode() string          { return "" }
+func (b basePolicy) Pick(_, u float64) int              { return pickUniform(b.k, u) }
+func (basePolicy) Observe(AttemptEvent)                 {}
+func (basePolicy) Telemetry(_, _, _ float64)            {}
+func (basePolicy) MaxAttempts() int                     { return MaxAttempts }
+func (basePolicy) FinalMode() string                    { return "" }
 
-// NoReset never aborts: one attempt, no timer.
+// NoReset never aborts: T_ex = +Inf.
 type NoReset struct{ basePolicy }
 
 // Name implements Policy.
@@ -86,59 +135,49 @@ func (NoReset) Name() string { return "NoReset" }
 
 // --- TailQuantileTB ---------------------------------------------------------------
 
-// TailQuantileTB times out at the q-quantile of recent attempt latencies
-// and retries within a token-bucket retry budget (10% of requests, burst
-// 10), the common gRPC/Finagle-style production default.
+// TailQuantileTB times out at the q-quantile of a W=200 censored KM window
+// and retries within a 10% token bucket: cap 10, +0.10 per completed
+// (ok/err) attempt, -1.0 per abort; no timer (+Inf) while tokens < 1.
 type TailQuantileTB struct {
 	basePolicy
-	q      float64
 	name   string
-	win    *window
-	tau    float64
-	since  int
+	km     kmEstimator
 	tokens float64
 }
 
 // NewTailQuantileTB builds the baseline for quantile q.
 func NewTailQuantileTB(k int, q float64, name string) *TailQuantileTB {
-	return &TailQuantileTB{basePolicy: basePolicy{k}, q: q, name: name, win: newWindow(1000), tokens: 10}
+	return &TailQuantileTB{basePolicy: basePolicy{k}, name: name, km: newKMEstimator(200, q), tokens: 10}
 }
 
 // Name implements Policy.
 func (p *TailQuantileTB) Name() string { return p.name }
 
 // Timeout implements Policy.
-func (p *TailQuantileTB) Timeout(_ float64, attempt int) (float64, bool) {
-	if attempt == 0 {
-		p.tokens = min(10, p.tokens+0.1)
-	}
-	if p.win.n < 50 || p.tau <= 0 {
+func (p *TailQuantileTB) Timeout(float64, int) (float64, bool) {
+	if p.tokens < 1-1e-9 || math.IsInf(p.km.est, 1) { // tolerance: 10 x 0.10 must refill one token
 		return 0, false
 	}
-	return p.tau, true
-}
-
-// AllowRetry spends a retry token.
-func (p *TailQuantileTB) AllowRetry(float64) bool {
-	if p.tokens >= 1 {
-		p.tokens--
-		return true
-	}
-	return false
+	return p.km.est, true
 }
 
 // Observe implements Policy.
 func (p *TailQuantileTB) Observe(ev AttemptEvent) {
-	p.win.add(ev.Elapsed, ev.Outcome == Abort)
-	if p.since++; p.since >= 32 {
-		p.since = 0
-		p.tau = quantile(p.win.values(), p.q)
+	if ev.Outcome == Abort {
+		p.tokens--
+	} else {
+		p.tokens = min(10, p.tokens+0.10)
 	}
+	p.km.observe(ev)
 }
+
+// Tokens exposes the bucket level (tests).
+func (p *TailQuantileTB) Tokens() float64 { return p.tokens }
 
 // --- LubyRestart ------------------------------------------------------------------
 
-// luby returns the i-th (1-based) term of Luby's universal restart sequence.
+// luby returns the i-th (1-based) term of Luby's universal restart
+// sequence 1, 1, 2, 1, 1, 2, 4, ...
 func luby(i int) float64 {
 	for k := 1; ; k++ {
 		if i == (1<<k)-1 {
@@ -150,251 +189,316 @@ func luby(i int) float64 {
 	}
 }
 
-// LubyRestart restarts attempt k after unit*luby(k+1), where unit is twice
-// the running median attempt latency (Luby, Sinclair & Zuckerman 1993).
+// LubyRestart restarts attempt k (0-based) after u0*luby(k+1) with
+// u0 = max(0.001, KM_p50) over a W=200 censored window (Luby, Sinclair &
+// Zuckerman 1993).
 type LubyRestart struct {
 	basePolicy
-	win   *window
-	unit  float64
-	since int
+	km kmEstimator
 }
 
 // NewLubyRestart builds the baseline.
 func NewLubyRestart(k int) *LubyRestart {
-	return &LubyRestart{basePolicy: basePolicy{k}, win: newWindow(1000)}
+	return &LubyRestart{basePolicy: basePolicy{k}, km: newKMEstimator(200, 0.5)}
 }
 
 // Name implements Policy.
 func (*LubyRestart) Name() string { return "LubyRestart" }
 
+// Unit is u0 (+Inf until warm).
+func (p *LubyRestart) Unit() float64 {
+	if math.IsInf(p.km.est, 1) {
+		return p.km.est
+	}
+	return max(0.001, p.km.est)
+}
+
 // Timeout implements Policy.
 func (p *LubyRestart) Timeout(_ float64, attempt int) (float64, bool) {
-	if p.win.n < 50 || p.unit <= 0 {
+	u := p.Unit()
+	if math.IsInf(u, 1) {
 		return 0, false
 	}
-	return p.unit * luby(attempt+1), true
+	return u * luby(attempt+1), true
 }
 
 // Observe implements Policy.
-func (p *LubyRestart) Observe(ev AttemptEvent) {
-	p.win.add(ev.Elapsed, ev.Outcome == Abort)
-	if p.since++; p.since >= 32 {
-		p.since = 0
-		p.unit = 2 * quantile(p.win.values(), 0.5)
-	}
-}
+func (p *LubyRestart) Observe(ev AttemptEvent) { p.km.observe(ev) }
 
 // --- LatOnlyEmpirical ---------------------------------------------------------------
 
-// LatOnlyEmpirical picks the renewal-optimal restart timer from a censored
-// Kaplan-Meier estimate of attempt latency, treating every completion (ok
-// or error) as success and ignoring load: the classic latency-only optimum.
+// LatOnlyConfig is the bprg configuration that turns the governor into the
+// latency-only renewal optimizer: the same 32-bin competing-risks KM
+// estimator and jitter/probe timer sampler, no Gate 1, no load guard, no
+// Gate 2 hysteresis, and a 0.5% improvement bar (best T_ec initialized to
+// t_0/1.005).
+func LatOnlyConfig() bprg.Config {
+	cfg := bprg.DefaultConfig()
+	cfg.Ablations.NoGate1 = true
+	cfg.Ablations.NoLoadGuard = true
+	cfg.DeltaSep = 0
+	cfg.GammaSuper = 1.005
+	cfg.GammaKeep = 1.005
+	cfg.DeltaSub = 0.005
+	return cfg
+}
+
+// LatOnlyEmpirical minimizes the estimated T_ec(tau). Every completion
+// (ok or error) is fed to the shared estimator as a completion, so the
+// objective (1-mu_ec)/T_ec reduces to 1/T_ec; aborts stay censored.
 type LatOnlyEmpirical struct {
 	basePolicy
-	win    *window
-	tau    float64
-	tOn    float64
-	since  int
-	active bool
+	g   *bprg.Governor
+	rng *bprg.DeterministicRng
 }
 
 // NewLatOnlyEmpirical builds the baseline.
-func NewLatOnlyEmpirical(k int) *LatOnlyEmpirical {
-	return &LatOnlyEmpirical{basePolicy: basePolicy{k}, win: newWindow(1000), tOn: 0.002}
+func NewLatOnlyEmpirical(k int, seed uint64) *LatOnlyEmpirical {
+	g, err := bprg.NewGovernor(LatOnlyConfig())
+	if err != nil {
+		panic(err)
+	}
+	return &LatOnlyEmpirical{basePolicy: basePolicy{k}, g: g, rng: bprg.NewDeterministicRng(seed)}
 }
 
 // Name implements Policy.
 func (*LatOnlyEmpirical) Name() string { return "LatOnlyEmpirical" }
 
 // Timeout implements Policy.
-func (p *LatOnlyEmpirical) Timeout(float64, int) (float64, bool) {
-	if !p.active {
-		return 0, false
-	}
-	return p.tau, true
+func (p *LatOnlyEmpirical) Timeout(_ float64, attempt int) (float64, bool) {
+	return p.g.SampleTimeout(attempt, p.rng)
 }
 
 // Observe implements Policy.
 func (p *LatOnlyEmpirical) Observe(ev AttemptEvent) {
-	p.win.add(ev.Elapsed, ev.Outcome == Abort)
+	obs := bprg.Observation{DurationSecs: ev.Elapsed, Outcome: bprg.OutcomeOk}
+	if ev.Outcome == Abort {
+		obs.Outcome = bprg.OutcomeAbort
+	}
 	if ev.HasTOn {
-		p.tOn = 0.9*p.tOn + 0.1*ev.TOn
+		obs.HasTOn, obs.TOnSecs = true, ev.TOn
 	}
-	if p.since++; p.since >= 64 && p.win.n >= 100 {
-		p.since = 0
-		p.recompute()
-	}
+	_ = p.g.Observe(obs)
 }
 
-func (p *LatOnlyEmpirical) recompute() {
-	n := p.win.n
-	idx := make([]int, n)
-	for i := range idx {
-		idx[i] = i
-	}
-	sort.Slice(idx, func(a, b int) bool { return p.win.v[idx[a]] < p.win.v[idx[b]] })
-	// Kaplan-Meier with censoring; cumulative E[min(S,t)] by integration.
-	surv, atRisk := 1.0, float64(n)
-	prevT, eMin := 0.0, 0.0
-	best, bestT := math.Inf(1), 0.0
-	for _, i := range idx {
-		t := p.win.v[i]
-		eMin += surv * (t - prevT)
-		prevT = t
-		if !p.win.c[i] {
-			surv *= 1 - 1/atRisk
-		}
-		atRisk--
-		f := 1 - surv
-		if f > 0.05 {
-			if cost := (eMin + surv*p.tOn) / f; cost < best {
-				best, bestT = cost, t
-			}
-		}
-	}
-	noReset := eMin // restricted mean over the observed horizon
-	p.active = surv <= 1e-9 && best < 0.95*noReset || surv > 1e-9 && best < 0.95*noReset
-	p.tau = bestT
-}
+// ActiveTau exposes the cutoff (tests).
+func (p *LatOnlyEmpirical) ActiveTau() float64 { return p.g.ActiveTau() }
 
 // --- LoadAwareHedge ---------------------------------------------------------------
 
-// LoadAwareHedge sends one hedge to another replica after the p95 attempt
-// latency (Dean & Barroso, "The Tail at Scale"), within a 10% hedge budget,
-// and suppresses hedging when measured utilization exceeds 0.5.
+// LoadAwareHedge is a LAEDGE-style concurrency-1 (restart, never
+// parallel) queue-gated restarter: timer = KM p90 over a W=250 censored
+// window, active only while the observed utilization rho_hat0 < 0.70,
+// and 5% of attempts run as unbounded shadow probes (+Inf) so the window
+// keeps seeing the uncensored tail. Without telemetry rho_hat0 is unknown
+// and treated as 0 (always active).
 type LoadAwareHedge struct {
 	basePolicy
-	win    *window
-	delay  float64
-	since  int
-	tokens float64
-	rho    float64
+	km  kmEstimator
+	rho float64
+	rng *bprg.DeterministicRng
 }
 
 // NewLoadAwareHedge builds the baseline.
-func NewLoadAwareHedge(k int) *LoadAwareHedge {
-	return &LoadAwareHedge{basePolicy: basePolicy{k}, win: newWindow(1000), tokens: 10}
+func NewLoadAwareHedge(k int, seed uint64) *LoadAwareHedge {
+	return &LoadAwareHedge{basePolicy: basePolicy{k}, km: newKMEstimator(250, 0.90), rng: bprg.NewDeterministicRng(seed)}
 }
 
 // Name implements Policy.
 func (*LoadAwareHedge) Name() string { return "LoadAwareHedge" }
 
-// Hedge implements Policy.
-func (p *LoadAwareHedge) Hedge(float64) (float64, bool) {
-	p.tokens = min(10, p.tokens+0.1)
-	if p.win.n < 50 || p.delay <= 0 || p.rho > 0.5 || p.tokens < 1 {
+// Timeout implements Policy.
+func (p *LoadAwareHedge) Timeout(float64, int) (float64, bool) {
+	if p.rho >= 0.70 || math.IsInf(p.km.est, 1) {
 		return 0, false
 	}
-	p.tokens--
-	return p.delay, true
+	if p.rng.Float64() < 0.05 {
+		return 0, false // shadow probe
+	}
+	return p.km.est, true
 }
-
-// MaxAttempts: primary + one hedge.
-func (*LoadAwareHedge) MaxAttempts() int { return 2 }
 
 // Telemetry implements Policy.
-func (p *LoadAwareHedge) Telemetry(_, rho float64) { p.rho = rho }
+func (p *LoadAwareHedge) Telemetry(_, rho, _ float64) { p.rho = rho }
 
 // Observe implements Policy.
-func (p *LoadAwareHedge) Observe(ev AttemptEvent) {
-	p.win.add(ev.Elapsed, ev.Outcome == Abort)
-	if p.since++; p.since >= 32 {
-		p.since = 0
-		p.delay = quantile(p.win.values(), 0.95)
-	}
-}
+func (p *LoadAwareHedge) Observe(ev AttemptEvent) { p.km.observe(ev) }
 
 // --- AdaptiveOutlierBreaker -------------------------------------------------------
 
-// AdaptiveOutlierBreaker is Envoy-style outlier detection: a replica with 5
-// consecutive failures (errors or p99 timeouts) is ejected for 30s times its
-// ejection count (at most half the pool), plus one retry at the p99 timer.
+// AdaptiveOutlierBreaker combines a Netflix Gradient2 latency gradient
+// with Envoy-style z-score outlier ejection; it never times out
+// (T_ex = +Inf) and only routes around ejected replicas.
+//
+// Per replica it keeps EWMA latency and error rate (alpha 0.05). Every 8
+// completions, when at least 5 replicas have >= 16 samples, an eligible
+// replica is ejected if its EWMA latency exceeds
+// max(med*5*clamp(long_rtt/short_rtt, 0.5, 1), med+0.050) or its EWMA error
+// rate exceeds max(mean+2*std, 0.40), where med is the median replica
+// EWMA latency, short_rtt the alpha-0.05 cluster latency EWMA and long_rtt
+// a 600-sample (alpha 1/600) EWMA. Ejection lasts 48 completions times
+// 2^(strikes-1), capped at 8x, for at most 25% of the pool. 1% of picks
+// probe uniformly over all replicas.
 type AdaptiveOutlierBreaker struct {
 	basePolicy
-	win         *window
-	tau         float64
-	since       int
-	consecutive []int
-	ejectUntil  []float64
-	ejections   []int
+	rng        *bprg.DeterministicRng
+	lat, err   []float64
+	n          []int
+	strikes    []int
+	ejectUntil []int // completion count at which the ejection ends
+	shortRTT   float64
+	longRTT    float64
+	nAll       int
 }
 
+// AOB parameters (canonical).
+const (
+	aobAlpha        = 0.05
+	aobLongAlpha    = 1.0 / 600
+	aobMinPerRep    = 16
+	aobMinReplicas  = 5
+	aobUpdateEvery  = 8
+	aobLatMult      = 5.0
+	aobLatFloor     = 0.050
+	aobErrZ         = 2.0
+	aobErrFloor     = 0.40
+	aobCooldown     = 48
+	aobMaxBackoff   = 8
+	aobMaxEjectFrac = 0.25
+	aobProbe        = 0.01
+)
+
 // NewAdaptiveOutlierBreaker builds the baseline.
-func NewAdaptiveOutlierBreaker(k int) *AdaptiveOutlierBreaker {
-	return &AdaptiveOutlierBreaker{basePolicy: basePolicy{k}, win: newWindow(1000),
-		consecutive: make([]int, k), ejectUntil: make([]float64, k), ejections: make([]int, k)}
+func NewAdaptiveOutlierBreaker(k int, seed uint64) *AdaptiveOutlierBreaker {
+	return &AdaptiveOutlierBreaker{basePolicy: basePolicy{k}, rng: bprg.NewDeterministicRng(seed),
+		lat: make([]float64, k), err: make([]float64, k), n: make([]int, k),
+		strikes: make([]int, k), ejectUntil: make([]int, k)}
 }
 
 // Name implements Policy.
 func (*AdaptiveOutlierBreaker) Name() string { return "AdaptiveOutlierBreaker" }
 
-// MaxAttempts: one retry.
-func (*AdaptiveOutlierBreaker) MaxAttempts() int { return 2 }
+func (p *AdaptiveOutlierBreaker) ejected(i int) bool { return p.ejectUntil[i] > p.nAll }
 
-// Timeout implements Policy.
-func (p *AdaptiveOutlierBreaker) Timeout(float64, int) (float64, bool) {
-	if p.win.n < 50 || p.tau <= 0 {
-		return 0, false
-	}
-	return p.tau, true
-}
-
-// Pick avoids ejected replicas.
-func (p *AdaptiveOutlierBreaker) Pick(now float64, ex uint64, u float64) int {
-	var ejected uint64
-	for i, t := range p.ejectUntil {
-		if t > now {
-			ejected |= 1 << i
+// Ejected reports the current ejection set (tests).
+func (p *AdaptiveOutlierBreaker) Ejected() []int {
+	var out []int
+	for i := 0; i < p.k; i++ {
+		if p.ejected(i) {
+			out = append(out, i)
 		}
 	}
-	all := uint64(1)<<p.k - 1
-	if all&^(ex|ejected) != 0 {
-		return pickUniform(p.k, ex|ejected, u)
+	return out
+}
+
+// Pick routes uniformly over non-ejected replicas (1% uniform probes).
+func (p *AdaptiveOutlierBreaker) Pick(_, u float64) int {
+	if p.rng.Float64() < aobProbe {
+		return pickUniform(p.k, u)
 	}
-	return pickUniform(p.k, ex, u)
+	var live []int
+	for i := 0; i < p.k; i++ {
+		if !p.ejected(i) {
+			live = append(live, i)
+		}
+	}
+	if len(live) == 0 {
+		return pickUniform(p.k, u)
+	}
+	return live[min(int(u*float64(len(live))), len(live)-1)]
 }
 
 // Observe implements Policy.
 func (p *AdaptiveOutlierBreaker) Observe(ev AttemptEvent) {
-	p.win.add(ev.Elapsed, ev.Outcome == Abort)
-	if p.since++; p.since >= 32 {
-		p.since = 0
-		p.tau = quantile(p.win.values(), 0.99)
-	}
-	if ev.Outcome == Ok {
-		p.consecutive[ev.Replica] = 0
+	if ev.Outcome == Abort {
 		return
 	}
-	p.consecutive[ev.Replica]++
-	if p.consecutive[ev.Replica] < 5 {
-		return
+	i, d := ev.Replica, ev.Elapsed
+	e := 0.0
+	if ev.Outcome == Err {
+		e = 1
 	}
-	p.consecutive[ev.Replica] = 0
-	active := 0
-	for _, t := range p.ejectUntil {
-		if t > ev.Now {
-			active++
+	if p.n[i] == 0 {
+		p.lat[i], p.err[i] = d, e
+	} else {
+		p.lat[i] += aobAlpha * (d - p.lat[i])
+		p.err[i] += aobAlpha * (e - p.err[i])
+	}
+	p.n[i]++
+	if p.nAll == 0 {
+		p.shortRTT, p.longRTT = d, d
+	} else {
+		p.shortRTT += aobAlpha * (d - p.shortRTT)
+		p.longRTT += aobLongAlpha * (d - p.longRTT)
+	}
+	p.nAll++
+	if p.nAll%aobUpdateEvery == 0 {
+		p.detect()
+	}
+}
+
+func (p *AdaptiveOutlierBreaker) detect() {
+	var el []int
+	for i := 0; i < p.k; i++ {
+		if p.n[i] >= aobMinPerRep {
+			el = append(el, i)
 		}
 	}
-	if active >= p.k/2 {
+	if len(el) < aobMinReplicas {
 		return
 	}
-	p.ejections[ev.Replica]++
-	p.ejectUntil[ev.Replica] = ev.Now + 30*float64(p.ejections[ev.Replica])
+	lats := make([]float64, len(el))
+	mean := 0.0
+	for j, i := range el {
+		lats[j] = p.lat[i]
+		mean += p.err[i]
+	}
+	mean /= float64(len(el))
+	v := 0.0
+	for _, i := range el {
+		v += (p.err[i] - mean) * (p.err[i] - mean)
+	}
+	std := math.Sqrt(v / float64(len(el)))
+	sort.Float64s(lats)
+	med := lats[len(lats)/2]
+	if len(lats)%2 == 0 {
+		med = (lats[len(lats)/2-1] + lats[len(lats)/2]) / 2
+	}
+	grad := 1.0
+	if p.shortRTT > 0 {
+		grad = min(1, max(0.5, p.longRTT/p.shortRTT))
+	}
+	latThresh := max(med*aobLatMult*grad, med+aobLatFloor)
+	errThresh := max(mean+aobErrZ*std, aobErrFloor)
+	maxEj := int(aobMaxEjectFrac * float64(p.k))
+	nEj := len(p.Ejected())
+	for _, i := range el {
+		if nEj >= maxEj {
+			return
+		}
+		if p.ejected(i) || (p.lat[i] <= latThresh && p.err[i] <= errThresh) {
+			continue
+		}
+		p.strikes[i]++
+		mult := min(1<<min(p.strikes[i]-1, 30), aobMaxBackoff)
+		p.ejectUntil[i] = p.nAll + aobCooldown*mult
+		nEj++
+	}
 }
 
 // --- BPRG ---------------------------------------------------------------------------
 
 // BPRG drives a real bprg.Governor exactly as the proxy does: attempt
-// outcome + elapsed, measured rebind overhead and (optionally) MetricsAPI
-// utilization with rhoIsEffective=true.
+// outcome + elapsed, measured rebind overhead and, with "observed"
+// telemetry, rolling utilization (rhoIsEffective=true) and gamma_leak.
 type BPRG struct {
 	basePolicy
 	name   string
 	g      *bprg.Governor
 	rng    *bprg.DeterministicRng
 	rho    float64
-	hasRho bool
+	gamma  float64
+	hasTel bool
 }
 
 // NewBPRG builds a governor policy from cfg.
@@ -415,7 +519,7 @@ func (p *BPRG) Timeout(_ float64, attempt int) (float64, bool) {
 }
 
 // Telemetry implements Policy.
-func (p *BPRG) Telemetry(_, rho float64) { p.rho, p.hasRho = rho, true }
+func (p *BPRG) Telemetry(_, rho, gamma float64) { p.rho, p.gamma, p.hasTel = rho, gamma, true }
 
 // Observe implements Policy.
 func (p *BPRG) Observe(ev AttemptEvent) {
@@ -431,8 +535,9 @@ func (p *BPRG) Observe(ev AttemptEvent) {
 	if ev.HasTOn {
 		obs.HasTOn, obs.TOnSecs = true, ev.TOn
 	}
-	if p.hasRho {
+	if p.hasTel {
 		obs.HasRho0, obs.Rho0, obs.RhoIsEffective = true, min(max(p.rho, 0), 1), true
+		obs.HasGammaLeak, obs.GammaLeak = true, p.gamma
 	}
 	_ = p.g.Observe(obs)
 }

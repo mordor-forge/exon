@@ -15,7 +15,7 @@ const usage = `exonctl — offline verification and benchmark tool for exon
 
 Usage:
   exonctl replay  --input testdata/golden_vectors.json [--tol 1e-9] [--format text|json]
-  exonctl bench   [--seeds 24] [--regimes all|R1,R5,Adv3] [--adversarial] [--format md|json]
+  exonctl bench   [--seeds 24] [--adv-seeds 12] [--regimes all|R1,R5,Adv3] [--adversarial] [--format md|json]
   exonctl inspect --input trace.json [--at-event N] [--bins] [--format text|json]
   exonctl version
 

@@ -1,172 +1,80 @@
 package sim
 
-import "math"
-
-// Regime is a named workload plus its acceptance gates. Workload parameters
-// are this implementation's calibration of each regime's name (the spec
-// fixes names and gates, not workloads); see README "Benchmark methodology".
+// Regime is a named canonical workload plus its acceptance gates
+// (docs/spec/ACCEPTANCE_TESTS.md Tier 5).
 type Regime struct {
 	Name        string
 	Adversarial bool
 	Desc        string
 	Work        Workload
-	// LeakPrior is the operator-configured cancellation.defaultLeakPrior.
-	LeakPrior float64
-	Gates     []Gate
+	Gates       []Gate
 }
 
-func constRate(l float64) func(float64) float64 { return func(float64) float64 { return l } }
+// K is the replica-pool size of every canonical regime.
+const K = 8
 
-// --- service-time building blocks -------------------------------------------------
+// one builds a single-phase observed workload.
+func one(n int, mu float64, tf, ts Dist, tOn, rho0, gamma float64) Workload {
+	return Workload{K: K, Observed: true, Phases: []Phase{{N: n, Mu: mu, Tf: tf, Ts: ts, TOn: tOn, Rho0: rho0, Gamma: gamma}}}
+}
 
-// greyFailure: fast lognormal mode plus independent grey-failure stalls.
-func greyFailure(fastMed, fastSig, pStall, stallMed, stallSig, pErr, errMed float64) Sampler {
-	return func(r *Rand, _ int, _ float64) (float64, bool) {
-		u := r.Float64()
-		switch {
-		case u < pErr:
-			return r.LogNormal(errMed, 0.3), false
-		case u < pErr+pStall:
-			return r.LogNormal(stallMed, stallSig), true
-		default:
-			return r.LogNormal(fastMed, fastSig), true
-		}
-	}
+func r1Phase(n int, m2 float64) Phase {
+	return Phase{N: n, Mu: 0.20, Tf: LN{0.020, 0.35}, Ts: HExp{0.025, 0.40, 0.045, m2}, TOn: 0.002, Rho0: 0.25, Gamma: 0.05}
+}
+
+func r2Phase(n int) Phase {
+	return Phase{N: n, Mu: 0.32, Tf: LN{0.085, 0.75}, Ts: LN{0.007, 0.35}, TOn: 0.002, Rho0: 0.25, Gamma: 0.05}
+}
+
+func r3Phase(n int) Phase {
+	return Phase{N: n, Mu: 0.10, Tf: Erlang{8, 0.020}, Ts: Erlang{4, 0.100}, TOn: 0.085, Rho0: 0.25, Gamma: 0.10}
+}
+
+func r5Phase(n int) Phase {
+	return Phase{N: n, Mu: 0.16, Tf: LN{0.020, 0.45}, Ts: HExp{0.020, 0.45, 0.040, 0.340}, TOn: 0.003, Rho0: 0.72, Gamma: 0.65}
+}
+
+func r6Phase(n int, rho0 float64) Phase {
+	return Phase{N: n, Mu: 0.20, Tf: LN{0.018, 0.35}, Ts: HExp{0.025, 0.35, 0.045, 0.650}, TOn: 0.002, Rho0: rho0, Gamma: 0.05}
+}
+
+func gammaPhase(n int) Phase {
+	return Phase{N: n, Mu: 0.10, Tf: GammaCV{0.030, 1.10}, Ts: GammaCV{0.030, 1.10}, TOn: 0.0045, Rho0: 0.25, Gamma: 0.10}
+}
+
+func single(p Phase, observed bool) Workload {
+	return Workload{K: K, Observed: observed, Phases: []Phase{p}}
 }
 
 // Regimes returns R1..R11 (and Adv1..Adv7 when adversarial).
 func Regimes(adversarial bool) []*Regime {
+	r7mu := []float64{0.85, 0.85, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01}
 	rs := []*Regime{
-		{
-			Name: "R1_HeavyTail_GreyFailure",
-			Desc: "20% independent grey-failure stalls (median 3s) over a 20ms fast path, HTTP/2 cancel",
-			Work: Workload{K: 8, Lambda: constRate(3), LambdaMax: 3, Duration: 900, Warmup: 60,
-				Sample: greyFailure(0.020, 0.25, 0.20, 3.0, 0.5, 0.01, 0.045), TOn: 0.005, Leak: 0.15,
-				HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "R2_FastFail_ErrorInversion",
-			Desc: "35% fast 503s (8ms) vs slow dispersed successes: resets would inflate errors",
-			Work: Workload{K: 8, Lambda: constRate(17), LambdaMax: 17, Duration: 300, Warmup: 30,
-				Sample: func(r *Rand, _ int, _ float64) (float64, bool) {
-					if r.Float64() < 0.35 {
-						return r.LogNormal(0.008, 0.3), false
-					}
-					return r.LogNormal(0.15, 0.8), true
-				}, TOn: 0.005, Leak: 0.15, HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "R3_LightTail_HighOverhead",
-			Desc: "light-tailed 50ms service with 30ms rebind overhead: resets never pay",
-			Work: Workload{K: 8, Lambda: constRate(60), LambdaMax: 60, Duration: 120, Warmup: 15,
-				Sample: greyFailure(0.050, 0.2, 0, 0, 0, 0.01, 0.050), TOn: 0.030, Leak: 0.15,
-				HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "R4_NonStationary_MultiPhase",
-			Desc: "three phases: grey failure + slow 504s -> light tail -> heavier grey failure + slow 504s",
-			Work: Workload{K: 8, Lambda: constRate(3), LambdaMax: 3, Duration: 900, Warmup: 30,
-				Sample: func(r *Rand, rep int, t float64) (float64, bool) {
-					switch {
-					case t < 330:
-						return greyFailure(0.020, 0.25, 0.15, 2.5, 0.5, 0.08, 2.5)(r, rep, t)
-					case t < 630:
-						return greyFailure(0.020, 0.25, 0, 0, 0, 0.08, 0.120)(r, rep, t)
-					default:
-						return greyFailure(0.020, 0.25, 0.30, 2.0, 0.5, 0.08, 2.5)(r, rep, t)
-					}
-				}, TOn: 0.005, Leak: 0.15, HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "R5_LeakyHighLoad_QueueStress",
-			Desc: "offered load ~0.56, leaky cancellation (80% of aborted work keeps running), MetricsAPI telemetry",
-			Work: Workload{K: 8, Lambda: constRate(40), LambdaMax: 40, Duration: 600, Warmup: 60,
-				Sample: greyFailure(0.050, 0.3, 0.10, 0.6, 0.4, 0.01, 0.050), TOn: 0.010, Leak: 0.80,
-				HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "R6_HighLoad_PromptCancel",
-			Desc: "offered load 0.75 dominated by stalls, prompt (GPU-local) cancellation",
-			Work: Workload{K: 8, Lambda: constRate(8.7), LambdaMax: 8.7, Duration: 600, Warmup: 60,
-				Sample: greyFailure(0.020, 0.25, 0.15, 4.0, 0.4, 0.005, 0.020), TOn: 0.004, Leak: 0,
-				HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0,
-		},
-		{
-			Name: "R7_Boundary_StickyReplica",
-			Desc: "one persistently slow replica (250ms vs 20ms) out of 8; ejection is the right fix",
-			Work: Workload{K: 8, Lambda: constRate(20), LambdaMax: 20, Duration: 300, Warmup: 30,
-				Sample: func(r *Rand, rep int, _ float64) (float64, bool) {
-					if r.Float64() < 0.08 {
-						return r.LogNormal(0.060, 0.3), false
-					}
-					if rep == 0 {
-						return r.LogNormal(0.250, 0.3), true
-					}
-					return r.LogNormal(0.020, 0.25), true
-				}, TOn: 0.004, Leak: 0.15, HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "R8_Boundary_CorrelatedOutage",
-			Desc: "pool-wide brownouts (x4) for 30s every 120s: retries land on equally slow replicas",
-			Work: Workload{K: 8, Lambda: constRate(10), LambdaMax: 10, Duration: 600, Warmup: 60,
-				Sample: func(r *Rand, _ int, t float64) (float64, bool) {
-					// The 2% errors are independent of latency, so the
-					// outcome coin is request-keyed (CRN coupling): every
-					// policy sees the same error rate and the mu_ec gate
-					// compares policies, not Monte-Carlo noise.
-					ok := r.RequestUniform() >= 0.02
-					s := r.LogNormal(0.040, 0.2)
-					if math.Mod(t, 120) < 30 {
-						s *= 4
-					}
-					return s, ok
-				}, TOn: 0.005, Leak: 0.15, HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "R9_Trimodal_DelayedInversion",
-			Desc: "fast successes, delayed 504s (~0.9s) and rare very slow successes",
-			Work: Workload{K: 8, Lambda: constRate(6), LambdaMax: 6, Duration: 600, Warmup: 60,
-				Sample: func(r *Rand, _ int, _ float64) (float64, bool) {
-					u := r.Float64()
-					switch {
-					case u < 0.20:
-						return r.LogNormal(0.9, 0.3), false
-					case u < 0.28:
-						return r.LogNormal(5.0, 0.4), true
-					default:
-						return r.LogNormal(0.030, 0.25), true
-					}
-				}, TOn: 0.005, Leak: 0.15, HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "R10_NoTelemetry_SelfEst",
-			Desc: "R5's leaky high-load workload without MetricsAPI: self-estimated load guard",
-			Work: Workload{K: 8, Lambda: constRate(40), LambdaMax: 40, Duration: 600, Warmup: 60,
-				Sample: greyFailure(0.050, 0.3, 0.10, 0.6, 0.4, 0.01, 0.050), TOn: 0.010, Leak: 0.80},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "R11_NearSeparatrix_OverheadBarrier",
-			Desc: "hyperexponential CV^2~1.35 just above 1; 30ms rebind overhead pushes it below the separatrix",
-			Work: Workload{K: 8, Lambda: constRate(15), LambdaMax: 15, Duration: 400, Warmup: 40,
-				Sample: func(r *Rand, _ int, _ float64) (float64, bool) {
-					ok := r.Float64() >= 0.01
-					if r.Float64() < 0.75 {
-						return r.Exp(0.035), ok
-					}
-					return r.Exp(0.080), ok
-				}, TOn: 0.030, Leak: 0.15, HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
+		{Name: "R1_HeavyTail_GreyFailure", Desc: "heavy-tailed grey-failure errors (HExp tail 0.7s) over a 20ms LN success path",
+			Work: single(r1Phase(2500, 0.700), true)},
+		{Name: "R2_FastFail_ErrorInversion", Desc: "32% fast 7ms errors vs dispersed 85ms successes: resets inflate mu_ec",
+			Work: single(r2Phase(2500), true)},
+		{Name: "R3_LightTail_HighOverhead", Desc: "Erlang (light-tailed) service with 85ms rebind overhead: resets never pay",
+			Work: single(r3Phase(2500), true)},
+		{Name: "R4_NonStationary_MultiPhase", Desc: "4x1000 requests: grey failure (m2 0.65s) -> R2 inversion -> R3 light tail -> R6 at rho0 0.72",
+			Work: Workload{K: K, Observed: true, Phases: []Phase{r1Phase(1000, 0.650), r2Phase(1000), r3Phase(1000), r6Phase(1000, 0.72)}}},
+		{Name: "R5_LeakyHighLoad_QueueStress", Desc: "rho0 0.72 with 65% leaky cancellation, observed telemetry",
+			Work: single(r5Phase(2500), true)},
+		{Name: "R6_HighLoad_PromptCancel", Desc: "rho0 0.75 grey failure with prompt (5% leak) cancellation",
+			Work: single(r6Phase(2500, 0.75), true)},
+		{Name: "R7_Boundary_StickyReplica", Desc: "replicas 0,1 fail 85% of attempts, replicas 2..7 1%",
+			Work: Workload{K: K, Observed: true, Phases: []Phase{{N: 2500, MuReplica: r7mu, Tf: LN{0.020, 0.30},
+				Ts: HExp{0.008, 0.50, 0.025, 0.095}, TOn: 0.004, Rho0: 0.25, Gamma: 0.05}}}},
+		{Name: "R8_Boundary_CorrelatedOutage", Desc: "Poisson pool-wide brownouts (0.08/s, 450ms): attempts dispatched inside fail late",
+			Work: Workload{K: K, Observed: true, Brownout: &Brownout{Rate: 0.08, Dur: 0.450},
+				Phases: []Phase{{N: 2500, Mu: 0.18, Tf: LN{0.022, 0.35}, Ts: LN{0.055, 0.35}, TOn: 0.010, Rho0: 0.30, Gamma: 0.30}}}},
+		{Name: "R9_Trimodal_DelayedInversion", Desc: "bimodal successes, mostly fast errors plus a 0.9s delayed-error mode",
+			Work: one(2500, 0.25, Mixture(0.35, Dist(LN{0.018, 0.20}), 0.65, Dist(LN{0.095, 0.20})),
+				Mixture(0.70, Dist(LN{0.008, 0.20}), 0.30, Dist(LN{0.900, 0.25})), 0.004, 0.25, 0.05)},
+		{Name: "R10_NoTelemetry_SelfEst", Desc: "R5 without telemetry: self-estimated load and leak",
+			Work: single(r5Phase(2500), false)},
+		{Name: "R11_NearSeparatrix_OverheadBarrier", Desc: "Gamma CV^2 1.10 just above 1; 4.5ms overhead puts it below the separatrix",
+			Work: single(gammaPhase(2500), true)},
 	}
 	if adversarial {
 		rs = append(rs, adversarialRegimes()...)
@@ -176,85 +84,39 @@ func Regimes(adversarial bool) []*Regime {
 }
 
 func adversarialRegimes() []*Regime {
-	return []*Regime{
-		{
-			Name: "Adv1_BurstyLightTail", Adversarial: true,
-			Desc: "on/off arrival bursts (x4) over light-tailed service: no spurious aborts",
-			Work: Workload{K: 8, Lambda: func(t float64) float64 {
-				if math.Mod(t, 20) < 4 {
-					return 160
-				}
-				return 40
-			}, LambdaMax: 160, Duration: 200, Warmup: 20,
-				Sample: greyFailure(0.030, 0.25, 0, 0, 0, 0.01, 0.030), TOn: 0.005, Leak: 0.15,
-				HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "Adv2_SlowDrift", Adversarial: true,
-			Desc: "median service drifts 20ms -> 200ms over the run: the timer must track, not abort",
-			Work: Workload{K: 8, Lambda: constRate(8), LambdaMax: 8, Duration: 600, Warmup: 30,
-				Sample: func(r *Rand, _ int, t float64) (float64, bool) {
-					med := 0.020 * math.Pow(10, min(t/630, 1))
-					return r.LogNormal(med, 0.25), r.Float64() >= 0.01
-				}, TOn: 0.005, Leak: 0.15, HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "Adv3_ErrorBurstStorm", Adversarial: true,
-			Desc: "grey failure plus 3s storms of 50% slow (2.5s) 504s every 60s, cooperative cancellation (5% leak)",
-			Work: Workload{K: 8, Lambda: constRate(3), LambdaMax: 3, Duration: 1200, Warmup: 30,
-				Sample: func(r *Rand, rep int, t float64) (float64, bool) {
-					if math.Mod(t, 60) < 3 && r.Float64() < 0.5 {
-						return r.LogNormal(2.5, 0.3), false
-					}
-					return greyFailure(0.020, 0.25, 0.15, 3.0, 0.5, 0.01, 0.030)(r, rep, t)
-				}, TOn: 0.005, Leak: 0.05, HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "Adv4_LoadSurgeLeaky", Adversarial: true,
-			Desc: "offered load surges 0.45 -> 0.85 for 60s every 180s with leaky cancellation",
-			Work: Workload{K: 8, Lambda: func(t float64) float64 {
-				if math.Mod(t, 180) < 60 {
-					return 20.5
-				}
-				return 10.8
-			}, LambdaMax: 20.5, Duration: 720, Warmup: 60,
-				Sample: greyFailure(0.100, 0.3, 0.12, 1.5, 0.4, 0.01, 0.100), TOn: 0.010, Leak: 0.6,
-				HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "Adv5_SubcriticalSlowErrors", Adversarial: true,
-			Desc: "low-dispersion successes with slow timeouts-as-errors: resets win sub-critically",
-			Work: Workload{K: 8, Lambda: constRate(10), LambdaMax: 10, Duration: 400, Warmup: 40,
-				Sample: func(r *Rand, _ int, _ float64) (float64, bool) {
-					if r.Float64() < 0.18 {
-						return r.LogNormal(0.30, 0.15), false
-					}
-					return r.LogNormal(0.055, 0.15), true
-				}, TOn: 0.004, Leak: 0.15, HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "Adv6_RareFastErrors", Adversarial: true,
-			Desc: "heavy-tail grey failure with rare fast 503s (0.5%): must not false-block as inversion",
-			Work: Workload{K: 8, Lambda: constRate(3), LambdaMax: 3, Duration: 600, Warmup: 60,
-				Sample: greyFailure(0.020, 0.25, 0.20, 3.0, 0.5, 0.005, 0.004), TOn: 0.005, Leak: 0.15,
-				HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
-		{
-			Name: "Adv7_ParetoTailSlowErrors", Adversarial: true,
-			Desc: "Pareto(1.3) service tail with errors concentrated in the slow tail",
-			Work: Workload{K: 8, Lambda: constRate(6), LambdaMax: 6, Duration: 600, Warmup: 60,
-				Sample: func(r *Rand, _ int, _ float64) (float64, bool) {
-					s := min(r.Pareto(0.015, 1.3), 60)
-					ok := s < 0.5 || r.Float64() >= 0.4
-					return s, ok
-				}, TOn: 0.005, Leak: 0.15, HasTelemetry: true, PollEvery: 5},
-			LeakPrior: 0.15,
-		},
+	grey := Phase{N: 200, Mu: 0.20, Tf: LN{0.015, 0.3}, Ts: Mixture(0.3, Dist(Unif{0.04, 0.06}), 0.7, Dist(Unif{0.4, 0.8})),
+		TOn: 0.002, Rho0: 0.25, Gamma: 0.05}
+	inv := Phase{N: 200, Mu: 0.25, Tf: Mixture(0.65, Dist(Unif{0.03, 0.05}), 0.35, Dist(Unif{0.25, 0.45})), Ts: LN{0.008, 0.3},
+		TOn: 0.002, Rho0: 0.25, Gamma: 0.05}
+	var flips []Phase
+	for i := 0; i < 10; i++ {
+		if i%2 == 0 {
+			flips = append(flips, grey)
+		} else {
+			flips = append(flips, inv)
+		}
 	}
+	adv1 := Phase{N: 2000, Mu: 0.10, Tf: Expo{0.030}, Ts: Expo{0.030}, TOn: 0.005, Rho0: 0.25, Gamma: 0.10}
+	adv2 := gammaPhase(2000)
+	rs := []*Regime{
+		{Name: "Adv1_PureExp", Desc: "memoryless Exp(30ms) service (CV^2 = 1): no reset can pay",
+			Work: single(adv1, true)},
+		{Name: "Adv2_NearSeparatrix", Desc: "Gamma CV^2 1.10 with 4.5ms overhead: must not chatter",
+			Work: single(adv2, true)},
+		{Name: "Adv3_JitterBracketSpike", Desc: "uniform spikes bracketing the jitter band; slow errors 0.6-0.8s",
+			Work: one(2500, 0.25, Mixture(0.75, Dist(Unif{0.008, 0.012}), 0.25, Dist(Unif{0.09, 0.11})),
+				Mixture(0.78, Dist(Unif{0.015, 0.017}), 0.22, Dist(Unif{0.60, 0.80})), 0.002, 0.25, 0.05)},
+		{Name: "Adv4_ExtremeLeakCliff", Desc: "rho0 0.76 with 95% leaky cancellation: resets fall off a cliff",
+			Work: one(2500, 0.20, LN{0.020, 0.35}, Mixture(0.40, Dist(Unif{0.04, 0.06}), 0.60, Dist(Unif{0.40, 0.70})), 0.003, 0.76, 0.95)},
+		{Name: "Adv5_SubcritFirstOrder", Desc: "65% slow LN(150ms) errors vs tight 10ms successes: first-order sub-critical gain",
+			Work: one(2000, 0.65, Unif{0.008, 0.012}, LN{0.150, 0.15}, 0.002, 0.25, 0.05)},
+		{Name: "Adv6_EfronLongRun", Desc: "rare fast errors plus 1s slow errors over 4500 requests: Efron tail must not false-block",
+			Work: one(4500, 0.20, Unif{0.005, 0.009}, Mixture(0.10, Dist(Unif{0.0035, 0.0045}), 0.90, Dist(Unif{0.95, 1.05})), 0.002, 0.30, 0.10)},
+		{Name: "Adv7_RapidFlip200", Desc: "flips every 200 requests between grey failure and error inversion",
+			Work: Workload{K: K, Observed: true, Phases: flips}},
+	}
+	for _, r := range rs {
+		r.Adversarial = true
+	}
+	return rs
 }

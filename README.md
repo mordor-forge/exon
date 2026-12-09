@@ -301,164 +301,196 @@ Exit codes: `0` pass, `1` check or gate failure, `2` usage error.
 
 ## Simulation benchmark
 
-`make simbench` runs `exonctl bench --seeds 24 --adversarial`: 18 workloads ×
-12 policies × 24 seeds. It takes about 9 s on 24 threads and is
-deterministic.
+`make simbench` runs `exonctl bench --seeds 24 --adversarial`: the 11
+regimes at 24 seeds and the 7 adversarial workloads at 12
+seeds (`--adv-seeds`, default `--seeds/2`), 12 policies each. It is
+deterministic and takes a few seconds.
+
+**It currently exits 1.** Under the canonical definitions 14 of
+18 workloads pass every gate. R10_NoTelemetry_SelfEst, Adv1_PureExp, Adv2_NearSeparatrix, Adv4_ExtremeLeakCliff fail; see
+[Failing gates](#failing-gates). The workloads, baselines and gates are
+fixed by the spec (`docs/spec/ACCEPTANCE_TESTS.md`, Tier 5) and were not
+tuned to pass.
+
+Every number in this section is generated from
+`exonctl bench --seeds 24 --adversarial --format json`.
 
 ### Method
 
-- **Simulator** (`internal/sim`): a paired common-random-numbers M/G/1×K
-  discrete-event simulator.
-  - K = 8 FCFS single-server replicas, Poisson arrivals (thinned for
-    time-varying rates), `BASE_SEED = 20260601`, `max_attempts = 16`.
-  - Attempt `i` of request `r` draws everything (replica pick, service time,
-    outcome, rebind jitter) from `SplitMix64(seed, r, i+2)`. Every policy
-    therefore sees the same arrivals and the same first attempts, and seeds
-    are paired across policies.
-- **Client view.** The client timer includes queueing time.
-  - A retry pays rebind overhead `t_on·U(0.5, 1.5)` and avoids already-tried
-    replicas.
-  - Errors are terminal. Only timer aborts restart.
-- **Leaky cancellation.** An aborted in-service attempt keeps its server busy
-  for `leak × remaining`. An aborted queued attempt leaves a ghost job of
-  `leak × service`. This is how HTTP/1.1 or uncooperative backends behave;
-  HTTP/2 `RST_STREAM` with cooperative handlers corresponds to a small leak.
-- **What the governor sees** is exactly what the proxy would see: outcome,
-  elapsed time, `t_on` on retries, and, when the regime has telemetry,
-  utilization polled every 5 s and fed as `rho` with `RhoIsEffective=true`.
+The authoritative definitions are in Tier 5 of
+[`docs/spec/ACCEPTANCE_TESTS.md`](docs/spec/ACCEPTANCE_TESTS.md), together
+with the regime parameter table and every interpretation choice. In short:
+
+- **Simulator** (`internal/sim`): a paired common-random-numbers
+  M/G/1×K discrete-event simulator.
+  - K = 8 FCFS replicas, `BASE_SEED = 20260601`, `max_attempts = 16`.
+  - Each phase issues exactly N Poisson requests at
+    `λ = ρ0·K / ⟨T_mix⟩`. No warmup is discarded.
+  - Attempt `i` of request `r` draws replica, rebind jitter, error coin and
+    service demand from its own CRN stream, so every policy sees the same
+    arrivals and first attempts within a (regime, seed) pair.
+- **Client view.** Replicas are picked uniformly per attempt. Retries pay
+  `t_on·U[0.8, 1.2]`; first attempts are free. The timer includes
+  queueing. Errors are terminal; only timer aborts restart.
+- **Leaky cancellation.** An aborted in-service attempt keeps running for
+  `γ·remaining`. An aborted queued attempt leaves a ghost job of
+  `γ·work`.
+- **R8** adds pool-wide brownouts: Poisson windows of 450 ms at 0.08/s.
+  An attempt dispatched inside one fails late. **R7** has per-replica
+  error rates.
+- **Telemetry.** `observed` passes `rho` over the last 100 completions
+  (`RhoIsEffective`) plus the regime's `gamma_leak` before every
+  observation. R10 passes nothing and the governor self-estimates.
 - **Metrics.**
-  - `G_ec` = successful requests / Σ end-to-end latency, i.e.
-    `(1-mu_ec)/E[T]`.
-  - `mu_ec` = (errors + requests unfinished at the hard stop) / requests.
-  - `rho_eff` = busy time including ghost work / (K × window).
-  - Also reported: attempts per request, abort rate and p99 latency.
-- **Statistics.** Each regime reports the paired per-seed `G_ec` difference
-  between exon-BPRG and every other policy, with a 95% t interval, a paired
-  t-test p-value, a Wilcoxon signed-rank p-value and seeds won.
-- **Baselines**, each tuned as described in the spec:
-  - `TailQuantileTB_p95` / `_p90`: censored windowed quantile timer with a
-    10% token-bucket retry budget.
-  - `LubyRestart`: unit = 2× median.
-  - `LatOnlyEmpirical`: censored KM renewal-optimal τ, ignoring outcome and
-    load.
-  - `LoadAwareHedge`: p95 hedge, 10% budget, suppressed above 50%
-    utilization.
-  - `AdaptiveOutlierBreaker`: p99 timer plus Envoy-style outlier ejection.
+  - `G_ec` = successful requests / Σ end-to-end latency.
+  - `mu_ec` counts errors plus requests unfinished at the hard stop.
+  - `rho_eff` = busy time including ghost work / (K × last arrival).
+  - Per regime, the paired per-seed `G_ec` difference against every
+    policy, with a 95% t interval, t-test and Wilcoxon p-values and seeds
+    won.
+- **Baselines** (shared cadence: warm after 50 completions, refresh every
+  16 observations, aborts censored in a Kaplan-Meier window):
+  - `TailQuantileTB_p95` / `_p90`: KM quantile over 200 attempts plus a
+    token bucket (cap 10, +0.1 per completion, −1 per abort).
+  - `LubyRestart`: Luby sequence with unit = KM median.
+  - `LatOnlyEmpirical`: the BPRG engine with Gate 1, the load guard and
+    hysteresis disabled; errors count as completions.
+  - `LoadAwareHedge`: KM p90 restart over 250 attempts while `rho < 0.70`,
+    with 5% shadow probes.
+  - `AdaptiveOutlierBreaker`: no timer; Gradient2 plus Envoy-style
+    outlier ejection.
 - **Causal ablations:** `NoGate1`, `NoOverheadTerm`, `PureExp` (unjittered
   exponential timer model) and `NoLoadGuard`.
 
-### Results (24 seeds, all 18 regimes pass every spec gate)
+### Results
 
-| Regime | exon-BPRG G_ec | mu_ec | NoReset G_ec | best tuned baseline: G_ec (mu_ec) | paired diff vs it [95% CI] | modal mode | gates |
-|---|---:|---:|---:|---|---|---|---|
-| R1_HeavyTail_GreyFailure | 25.38 | 0.0019 | 0.68 | LubyRestart 26.07 (0.0061) | -0.69 [-1.15, -0.24] | SUPERCRIT | 3/3 |
-| R2_FastFail_ErrorInversion | 2.96 | 0.3501 | 2.96 | TailQuantileTB_p95 3.32 (0.3747) | -0.36 [-0.39, -0.33] | BLOCKED_INVERSION | 2/2 |
-| R3_LightTail_HighOverhead | 14.67 | 0.0100 | 14.67 | LoadAwareHedge 14.68 (0.0100) | -0.01 [-0.01, -0.00] | DISABLED_SEPARATRIX | 2/2 |
-| R4_NonStationary_MultiPhase | 21.57 | 0.0007 | 0.99 | LubyRestart 21.75 (0.0000) | -0.18 [-1.06, +0.70] | SUBCRIT | 2/2 |
-| R5_LeakyHighLoad_QueueStress | 1.89 | 0.0101 | 2.42 | TailQuantileTB_p95 2.42 (0.0102) | -0.53 [-0.60, -0.47] | BLOCKED_OVERLOAD | 3/3 |
-| R6_HighLoad_PromptCancel | 27.17 | 0.0057 | 0.14 | LubyRestart 33.36 (0.0059) | -6.19 [-8.52, -3.87] | SUPERCRIT | 5/5 |
-| R7_Boundary_StickyReplica | 29.55 | 0.0079 | 11.30 | LubyRestart 30.62 (0.0155) | -1.08 [-1.44, -0.71] | SUPERCRIT | 2/2 |
-| R8_Boundary_CorrelatedOutage | 12.25 | 0.0201 | 12.65 | LoadAwareHedge 12.65 (0.0201) | -0.41 [-0.46, -0.35] | SUBCRIT | 2/2 |
-| R9_Trimodal_DelayedInversion | 10.38 | 0.0075 | 0.29 | LubyRestart 11.63 (0.0005) | -1.25 [-3.13, +0.63] | SUPERCRIT | 4/4 |
-| R10_NoTelemetry_SelfEst | 2.41 | 0.0100 | 2.42 | LoadAwareHedge 2.43 (0.0100) | -0.02 [-0.02, -0.01] | BLOCKED_OVERLOAD | 4/4 |
-| R11_NearSeparatrix_OverheadBarrier | 19.10 | 0.0101 | 19.14 | AdaptiveOutlierBreaker 19.37 (0.0100) | -0.28 [-0.34, -0.21] | DISABLED_SEPARATRIX | 2/2 |
-| Adv1_BurstyLightTail | 21.66 | 0.0102 | 21.67 | LoadAwareHedge 21.79 (0.0102) | -0.12 [-0.15, -0.09] | DISABLED_SEPARATRIX | 1/1 |
-| Adv2_SlowDrift | 11.10 | 0.0099 | 11.10 | LoadAwareHedge 11.10 (0.0099) | -0.00 [-0.01, +0.00] | DISABLED_SEPARATRIX | 1/1 |
-| Adv3_ErrorBurstStorm | 26.76 | 0.0064 | 0.82 | LubyRestart 28.42 (0.0112) | -1.65 [-2.30, -1.01] | SUPERCRIT | 2/2 |
-| Adv4_LoadSurgeLeaky | 0.65 | 0.0105 | 0.74 | TailQuantileTB_p95 0.79 (0.0103) | -0.14 [-0.16, -0.12] | BLOCKED_OVERLOAD | 1/1 |
-| Adv5_SubcriticalSlowErrors | 11.18 | 0.0034 | 7.14 | LatOnlyEmpirical 11.48 (0.0148) | -0.30 [-0.38, -0.23] | SUBCRIT | 3/3 |
-| Adv6_RareFastErrors | 24.90 | 0.0077 | 0.69 | LubyRestart 26.92 (0.0068) | -2.02 [-3.16, -0.88] | SUPERCRIT | 1/1 |
-| Adv7_ParetoTailSlowErrors | 22.92 | 0.0001 | 9.29 | LubyRestart 24.69 (0.0000) | -1.77 [-2.69, -0.85] | SUPERCRIT | 2/2 |
+"Best baseline" is the highest mean `G_ec` among the six tuned baselines
+(NoReset and the ablations excluded).
 
-Robustness across all 18 regimes:
+| Regime | seeds | exon-BPRG G_ec | mu_ec | rho_eff | abort rate | NoReset G_ec (mu_ec) | best baseline G_ec (mu_ec) | paired diff vs it [95% CI] | modal mode | gates |
+|---|---:|---:|---:|---:|---:|---|---|---|---|---|
+| R1_HeavyTail_GreyFailure | 24 | 23.87 | 0.0206 | 0.093 | 0.330 | 2.69 (0.2003) | LatOnlyEmpirical 23.88 (0.0239) | -0.01 [-0.43, +0.41] | SUPERCRIT | 3/3 |
+| R2_FastFail_ErrorInversion | 24 | 7.96 | 0.3196 | 0.253 | 0.000 | 7.96 (0.3196) | LoadAwareHedge 8.47 (0.3501) | -0.51 [-0.60, -0.43] | BLOCKED_INVERSION | 2/2 |
+| R3_LightTail_HighOverhead | 24 | 23.41 | 0.0999 | 0.252 | 0.004 | 23.43 (0.1018) | TailQuantileTB_p95 23.50 (0.0682) | -0.10 [-0.30, +0.11] | DISABLED_SEPARATRIX | 2/2 |
+| R4_NonStationary_MultiPhase | 24 | 15.00 | 0.1206 | 0.189 | 0.230 | 2.40 (0.2062) | LatOnlyEmpirical 14.79 (0.2390) | +0.22 [-0.23, +0.67] | SUPERCRIT | 2/2 |
+| R5_LeakyHighLoad_QueueStress | 24 | 1.46 | 0.1551 | 0.751 | 0.119 | 1.67 (0.1613) | TailQuantileTB_p95 1.81 (0.1542) | -0.35 [-0.48, -0.21] | BLOCKED_OVERLOAD | 3/3 |
+| R6_HighLoad_PromptCancel | 24 | 18.06 | 0.0207 | 0.276 | 0.390 | 0.57 (0.2003) | LubyRestart 19.75 (0.0157) | -1.69 [-2.70, -0.68] | SUPERCRIT | 5/5 |
+| R7_Boundary_StickyReplica | 24 | 27.04 | 0.1220 | 0.221 | 0.181 | 15.51 (0.2190) | AdaptiveOutlierBreaker 33.96 (0.0437) | -6.92 [-7.95, -5.88] | SUPERCRIT | 2/2 |
+| R8_Boundary_CorrelatedOutage | 24 | 8.37 | 0.1738 | 0.404 | 0.153 | 8.33 (0.2083) | LatOnlyEmpirical 8.63 (0.1672) | -0.27 [-0.54, +0.01] | SUPERCRIT | 2/2 |
+| R9_Trimodal_DelayedInversion | 24 | 9.01 | 0.1991 | 0.161 | 0.130 | 3.46 (0.2498) | LatOnlyEmpirical 7.52 (0.4399) | +1.49 [+1.36, +1.62] | SUPERCRIT | 4/4 |
+| R10_NoTelemetry_SelfEst | 24 | 1.67 | 0.1605 | 0.703 | 0.010 | 1.67 (0.1613) | TailQuantileTB_p95 1.81 (0.1542) | -0.14 [-0.23, -0.06] | BLOCKED_OVERLOAD | **3/4 FAIL** |
+| R11_NearSeparatrix_OverheadBarrier | 24 | 22.43 | 0.1009 | 0.251 | 0.070 | 22.32 (0.1018) | LoadAwareHedge 22.92 (0.1014) | -0.49 [-0.72, -0.26] | BLOCKED_INVERSION | 2/2 |
+| Adv1_PureExp | 12 | 22.28 | 0.1003 | 0.253 | 0.051 | 22.22 (0.1012) | TailQuantileTB_p90 22.77 (0.1002) | -0.49 [-0.75, -0.22] | BLOCKED_INVERSION | **0/1 FAIL** |
+| Adv2_NearSeparatrix | 12 | 22.19 | 0.1005 | 0.253 | 0.065 | 22.12 (0.1012) | LoadAwareHedge 22.83 (0.1008) | -0.63 [-0.89, -0.37] | BLOCKED_INVERSION | **0/1 FAIL** |
+| Adv3_JitterBracketSpike | 12 | 28.06 | 0.0801 | 0.111 | 0.442 | 5.33 (0.2468) | LubyRestart 34.76 (0.0719) | -6.71 [-7.79, -5.62] | SUPERCRIT | 2/2 |
+| Adv4_ExtremeLeakCliff | 12 | 1.04 | 0.1968 | 0.755 | 0.027 | 1.14 (0.1981) | LoadAwareHedge 1.01 (0.1934) | +0.03 [-0.01, +0.06] | BLOCKED_OVERLOAD | **1/2 FAIL** |
+| Adv5_SubcritFirstOrder | 12 | 12.39 | 0.1465 | 0.166 | 0.642 | 2.83 (0.6468) | LatOnlyEmpirical 12.69 (0.1415) | -0.30 [-1.09, +0.48] | SUBCRIT | 3/3 |
+| Adv6_EfronLongRun | 12 | 53.08 | 0.0298 | 0.059 | 0.245 | 2.05 (0.2011) | LatOnlyEmpirical 56.05 (0.0291) | -2.97 [-4.78, -1.16] | SUPERCRIT | 3/3 |
+| Adv7_RapidFlip200 | 12 | 10.14 | 0.2085 | 0.151 | 0.300 | 4.50 (0.2212) | LatOnlyEmpirical 13.99 (0.2715) | -3.85 [-5.23, -2.47] | BLOCKED_INVERSION | 2/2 |
+
+Robustness across all 18 workloads:
 
 | Policy | geo-mean G_ec / NoReset | worst G_ec / NoReset (regime) | regimes < 0.97x NoReset | worst mu_ec - mu_NoReset (regime) | max rho_eff |
 |---|---:|---|---:|---|---:|
-| **exon-BPRG** | **3.90x** | 0.781x (R5) | 3 | +0.0023 (Adv6) | 0.614 |
-| NoReset | 1.00x | 1.000x | 0 | +0.0000 | 0.734 |
-| TailQuantileTB_p95 | 1.22x | 0.915x (R3) | 4 | +0.0246 (R2) | 0.631 |
-| TailQuantileTB_p90 | 1.23x | 0.894x (R3) | 4 | +0.0310 (R2) | 0.623 |
-| LubyRestart | 2.14x | 0.023x (R10) | 8 | +0.1017 (R2) | 0.899 |
-| LatOnlyEmpirical | 1.54x | 0.054x (R10) | 5 | +0.5863 (R2) | 0.960 |
-| LoadAwareHedge | 1.02x | 1.000x | 0 | +0.0011 (R2) | 0.733 |
-| AdaptiveOutlierBreaker | 0.60x | 0.013x (R10) | 8 | +0.0143 (R2) | 0.655 |
-| Abl-NoGate1 | 3.97x | 0.778x (R5) | 3 | +0.0570 (R2) | 0.615 |
-| Abl-NoOverheadTerm | 3.90x | 0.782x (R5) | 3 | +0.0023 (Adv6) | 0.614 |
-| Abl-PureExp | 3.16x | 0.927x (Adv4) | 1 | +0.0037 (Adv6) | 0.573 |
-| Abl-NoLoadGuard | 3.42x | 0.311x (R10) | 4 | +0.0022 (Adv6) | 0.857 |
+| **exon-BPRG** | **2.43x** | 0.875x (R5) | 2 | +0.0000 | 0.755 |
+| NoReset | 1.00x | 1.000x | 0 | +0.0000 | 0.735 |
+| TailQuantileTB_p95 | 1.19x | 0.844x (Adv4) | 2 | +0.0148 (R2) | 0.770 |
+| TailQuantileTB_p90 | 1.33x | 0.811x (Adv4) | 2 | +0.0286 (R2) | 0.780 |
+| LubyRestart | 1.52x | 0.047x (Adv4) | 6 | +0.2344 (R2) | 0.975 |
+| LatOnlyEmpirical | 2.05x | 0.360x (Adv4) | 4 | +0.4718 (R2) | 0.906 |
+| LoadAwareHedge | 1.39x | 0.889x (Adv4) | 1 | +0.0304 (R2) | 0.763 |
+| AdaptiveOutlierBreaker | 0.94x | 0.756x (Adv4) | 12 | +0.0000 | 0.726 |
+| Abl-NoGate1 | 2.52x | 0.866x (R5) | 2 | +0.0486 (R2) | 0.755 |
+| Abl-NoOverheadTerm | 2.43x | 0.875x (R5) | 2 | +0.0000 | 0.755 |
+| Abl-PureExp | 2.00x | 0.981x (R5) | 0 | +0.0000 | 0.738 |
+| Abl-NoLoadGuard | 2.15x | 0.378x (Adv4) | 3 | +0.0000 | 0.894 |
+
+### Failing gates
+
+| Regime | Gate | Observed |
+|---|---|---|
+| R10_NoTelemetry_SelfEst | `G_ec >= 1.70` | 1.6708 |
+| Adv1_PureExp | `abort rate <= 0.02` | 0.0506 |
+| Adv2_NearSeparatrix | `abort rate <= 0.03` | 0.0647 |
+| Adv4_ExtremeLeakCliff | `G_ec >= 0.95x NoReset` | exon-BPRG 1.0366 vs NoReset 1.1380 |
+
+Each failure was traced per observation through the governor snapshot. All
+four are governor behavior, not simulator bugs.
+
+- **R10 (`G_ec ≥ 1.70`).** exon-BPRG holds `BLOCKED_OVERLOAD` and runs at
+  0.998× NoReset (1.671 vs 1.674). NoReset itself
+  is below the gate. The self-estimated load is near 0.70, and with the
+  default leak prior of 0.50 the load guard forbids resets. Short tail
+  restarts do pay here: TailQuantileTB_p95 reaches
+  1.814 and LoadAwareHedge
+  1.788. Passing would need a less conservative load
+  guard, a design change rather than a sim fix. The other three R10 gates
+  pass, including `≥ 2× NoLoadGuard`.
+- **Adv1 (abort ≤ 0.02) and Adv2 (abort ≤ 0.03).** The abort rates are
+  0.0506 and 0.0647, but `G_ec` is unaffected
+  (1.003× and 1.003× NoReset). The aborts come from
+  early-warmup overreaction in about half of the seeds. The sojourn time
+  of an exponential server at low load has CV² = 1. In the Adv1 seed-1
+  trace, however, the first estimate (64 observations, about 1 s) reads
+  CV² ≈ 1.65. The governor goes SUPERCRIT, and its own censored aborts keep
+  the CV² estimate above the separatrix for about 600 events. All of that
+  seed's 297 aborts happen in the first 5 s. After that it settles into
+  `DISABLED_SEPARATRIX` / `BLOCKED_INVERSION` and never resets again. Adv2
+  (Gamma CV² 1.10) fails the same way. `Abl-PureExp`, which has no jitter
+  or deep-probe correction, aborts only 0.0160 and
+  0.0197. The cause is therefore the
+  small-sample CV² estimate during warmup together with the probe sampler,
+  not the separatrix itself.
+- **Adv4 (`G_ec ≥ 0.95× NoReset`).** exon-BPRG reaches 0.911×.
+  In the seed-3 trace the observed `rho` over the first 64 completions is
+  0.43 because the pool starts empty, while the target load is 0.76. The
+  governor goes SUPERCRIT and aborts 102 attempts in the first 2.2 s at
+  `γ = 0.95`. The load guard then trips (`BLOCKED_OVERLOAD`) and no further
+  reset happens. The leaked ghost work, however, leaves a backlog that a
+  0.76-loaded FCFS pool drains slowly, which costs about 22% of `G_ec` on
+  that seed. The `rho_eff ≤ 0.78` gate passes. Every reset baseline also
+  loses to NoReset here; the best, LoadAwareHedge, reaches
+  1.011 against 1.138.
 
 ### Reading the results honestly
 
-- **exon-BPRG is not the per-regime winner.** In every regime some tuned
-  baseline, most often `LubyRestart`, has a higher mean `G_ec`. The gap is
-  significant at p < 0.05 in 15 of 18 regimes. The largest gap is R6, by
-  6.2/s.
-- **Its value is robustness.** It has the best geometric-mean gain over
-  NoReset (3.9×). It never adds more than 0.0023 to `mu_ec`, and it is the
-  only policy that captures most of the heavy-tail gains without collapsing
-  elsewhere.
-  - LubyRestart, the strongest per-regime baseline, falls to 0.02× NoReset
-    under leaky high load (R10) and adds +0.10 `mu_ec` under fast-error
-    inversion (R2).
-  - LatOnlyEmpirical adds +0.59 `mu_ec` in R2.
-  - The safe baselines (TailQuantile, LoadAwareHedge) barely move off
-    NoReset.
-- **Where exon-BPRG loses to NoReset:**
-  - R5 (0.78×, leaky high load with MetricsAPI telemetry);
-  - Adv4 (0.88×, leaky load surges);
-  - R8 (0.968×, pool-wide brownouts).
-
-  All three are within their gates. The load guard engages, but only after
-  some resets have already added leaked work. With telemetry, `rho` starts
-  low, so the governor resets more before the guard trips, and does worse
-  (R5) than the self-estimated variant (R10, 0.997×). Its `1/(1-rho)` queue
-  model also does not capture the head-of-line blocking that ghost jobs cause
-  in FCFS queues.
+- **exon-BPRG is the per-workload `G_ec` winner in only 2 of
+  18 workloads.** `LatOnlyEmpirical` is the strongest
+  single baseline on grey-failure workloads, and `LubyRestart` wins R6 and
+  Adv3. In R7, as the spec expects, `AdaptiveOutlierBreaker` wins by
+  routing around the sticky replicas
+  (33.960 vs 27.043).
+- **Its value is robustness.**
+  - It never raises `mu_ec` above NoReset (worst difference
+    +0.0000).
+  - Its geometric-mean gain over NoReset is 2.43×.
+  - Its worst case is 0.875× in
+    R5.
+  - The aggressive baselines buy their wins with error inflation or a
+    collapse under leaky load. `LatOnlyEmpirical` adds
+    +0.4718 to `mu_ec` in
+    R2 and falls to
+    0.360× in
+    Adv4. `LubyRestart` falls to
+    0.047× in Adv4.
+- **Where exon-BPRG loses to NoReset:** R5 (0.875×, within its gate)
+  and Adv4 (0.911×, failing). In both, resets placed before the
+  load guard engages add leaked work at high load. In R5 the observed
+  `rho` starts low, so it resets more than the self-estimating R10 variant
+  (0.998×).
 - **Ablations:**
-  - `PureExp` (no jitter or deep-probe correction) costs the most gain
-    (3.16×), yet it has the best worst case (0.93×).
-  - `NoLoadGuard` collapses under leaky load (0.31× in R10).
-  - `NoGate1` gains slightly more `G_ec` overall but raises `mu_ec` by 0.057
-    in R2. Gate 1 trades goodput for accuracy by design.
-  - `NoOverheadTerm` is indistinguishable from the full governor except near
-    the separatrix (R11).
-
-### Regime parameters and calibration notes
-
-The spec fixes the gates and leaves the workloads to the implementation, so
-they were calibrated to physically plausible values. Each regime is defined in
-[`internal/sim/regimes.go`](internal/sim/regimes.go) with its description.
-`greyFailure(m, σ, p_stall, m_stall, σ_stall, p_err, m_err)` draws a lognormal
-fast path, an independent stall with probability `p_stall`, and errors with
-probability `p_err` at median latency `m_err`.
-
-Calibration choices that affect the outcome:
-
-1. **Gate 1 compares means.** `t_F` is the mean success latency including
-   the heavy tail, so any error class with `mu_hat > 1%` that is faster than
-   the tail-inflated mean triggers `BLOCKED_INVERSION`. This holds even when
-   resets would still help, because Gate 1 compares means, not conditional
-   latencies. R1, R6 and Adv6 therefore keep fast errors at or below 1% and
-   0.5%. Regimes with many errors (R4, Adv3) make them slow 504s.
-2. **R4 and Adv3 use λ = 3/s and leak 0.05**, i.e. cooperative HTTP/2
-   cancellation. With leak 0.15 at λ ≥ 3, queueing inflates fast-path latency
-   and the self-estimated leak heuristic misfires (`leak_est` ≈ 0.93). That
-   causes `BLOCKED_OVERLOAD` episodes: Adv3 falls to about 12/s, below its
-   25/s gate.
-3. **R5 and R10 are one workload:** λ = 40/s, 80% leak, offered load about
-   0.56. They differ only in telemetry, which isolates the
-   MetricsAPI-versus-self-estimate effect above.
-4. **R11** uses a 0.75·Exp(35 ms) / 0.25·Exp(80 ms) hyperexponential with
-   30 ms rebind overhead. FCFS queueing inflates the CV² the governor
-   observes, so the service-time CV² must sit just above 1 for the
-   overhead-adjusted separatrix to bind.
-5. **R8 couples the outcome coin to the request**
-   (`Rand.RequestUniform`). R8's 2% errors are independent of latency, so
-   this leaves every policy's error rate unchanged. With independent
-   per-attempt coins, the strict `mu_ec ≤ mu_NoReset` gate compared
-   Monte-Carlo noise: a 2·10⁻⁵ difference over about 140k requests.
-   Regimes whose outcome correlates with latency (R2, R9, Adv5, Adv7) keep
-   per-attempt coins, so a retry really can escape a slow error.
+  - `PureExp` has the best worst case (0.981×) and
+    fewer aborts in Adv1/Adv2, but it gives up part of the gain
+    (geo-mean 2.00×) and collapses in Adv5
+    (2.936 vs 12.390).
+  - `NoLoadGuard` falls to 0.378× in
+    Adv4.
+  - `NoGate1` has a slightly higher geo-mean
+    (2.52×) but adds +0.0486 to `mu_ec`
+    in R2. Gate 1 trades goodput for accuracy
+    by design.
+  - `NoOverheadTerm` is indistinguishable from the full governor at these
+    overheads (geo-mean 2.43×).
 
 ## Development
 

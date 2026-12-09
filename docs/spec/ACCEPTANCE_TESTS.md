@@ -115,7 +115,57 @@ Using `controller-runtime` fake client (and `envtest` when `KUBEBUILDER_ASSETS` 
    # Must exit 0 printing PASS (13/13 checkpoints, deconvolution_check, sampling_contract)
    ```
 3. **Reproducible SOTA Benchmark Suite (`exonctl bench --seeds 24 --adversarial`):**
-   Implements the paired CRN M/G/1$\times K$ ($K = 8$, `BASE_SEED = 20260601`, `max_attempts = 16`) discrete-event simulator with `NoReset`, `TailQuantileTB_p95`, `TailQuantileTB_p90`, `LubyRestart`, `LatOnlyEmpirical`, `LoadAwareHedge`, `AdaptiveOutlierBreaker`, and all 4 causal ablations across all 11 regimes (`R1..R11`) and 7 adversarial workloads (`Adv1..Adv7`), passing:
+   A paired common-random-numbers (CRN) M/G/1$\times K$ discrete-event simulator (`internal/sim`) runs `exon-BPRG`, the 7 baselines (`NoReset`, `TailQuantileTB_p95`, `TailQuantileTB_p90`, `LubyRestart`, `LatOnlyEmpirical`, `LoadAwareHedge`, `AdaptiveOutlierBreaker`) and the 4 causal ablations (`NoGate1`, `NoOverheadTerm`, `PureExp`, `NoLoadGuard`) on 11 regimes (`R1..R11`, `N_SEEDS = 24`) and 7 adversarial workloads (`Adv1..Adv7`, `N_SEEDS = 12`, i.e. `--seeds/2`, overridable with `--adv-seeds`). `exonctl bench` exits non-zero if any gate below fails.
+
+   **3.1 DES mechanics (canonical).**
+   - $K = 8$ FCFS single-server replicas, `BASE_SEED = 20260601`, `max_attempts = 16`. Seed $i$ of every regime is `BASE_SEED + i`; within a (regime, seed) pair every policy sees the same arrivals, brownouts and per-attempt draws (CRN pairing).
+   - **Arrivals.** Each phase issues exactly $N$ requests as a Poisson process with $\lambda = \rho_0 K / \langle T_{\mathrm{mix}} \rangle$, $\langle T_{\mathrm{mix}} \rangle = (1-\mu)\,\mathbb{E}[T_{ok}] + \mu\,\mathbb{E}[T_{err}]$. Phases run back to back; a request's phase fixes its distributions, $\mu$, $T_{on}$ and $\gamma$. Every request counts: there is no warmup discard.
+   - **Attempts.** Attempt $i$ of request $r$ draws, in this order from `SplitMix64(seed, r, i+2)`: replica pick $u_{pick}$ (uniform over all $K$ replicas, retries included), rebind jitter $u_{on}$, error coin $u_{err}$ (error iff $u_{err} < \mu$, or $\mu_{replica}$ in R7), then the service demand from $T_{ok}$ or $T_{err}$. First attempts dispatch immediately; re-dispatches wait $T_{on} \cdot U[0.8, 1.2]$ (`first_try_free`). Errors are terminal; only timer aborts restart. Requests still unfinished at the hard stop ($20\,t_{last} + 600$ s) count as errors.
+   - **Client timer** starts at dispatch and includes queueing. A timer is armed only if another attempt is allowed (`idx + 1 < max_attempts`).
+   - **Leaky cancellation.** An aborted in-service attempt keeps its server busy for $\gamma \cdot rem$, $rem = t_{start} + s_{work} - t_{abort}$. An aborted queued attempt leaves a ghost job of $\gamma \cdot s_{work}$ that runs when it reaches the head of the queue.
+   - **R8 brownouts.** Pool-wide outage windows $[o_t, o_t + 0.45)$ s with Poisson starts at 0.08/s from a dedicated stream `SplitMix64(seed, 0, 3)`. An attempt whose dispatch instant falls inside an outage fails, and the remaining outage time is added to its service demand. Overlapping windows merge (union).
+   - **Telemetry.** `observed`: before each observation the policy receives $\hat\rho_0 = \min(0.95,\ \Delta busy / (K \Delta t))$ over the last 100 attempt completions (anchored at the run start until 100 exist; ghost work included) and the regime's $\gamma$ as `gamma_leak`. `none`: neither is passed and the governor self-estimates load and leak.
+   - **Distributions** are parameterised by their mean: $\mathrm{LN}(m, \sigma)$ with $\mu_{ln} = \ln m - \sigma^2/2$; $\mathrm{Exp}(m)$; $\mathrm{Erlang}(k, m)$ (sum of $k$ exponentials of mean $m/k$); $\Gamma_{cv}(m, cv^2)$ with shape $1/cv^2$, scale $m\,cv^2$; $\mathrm{HExp}(s; p, m_1, m_2) = s + \mathrm{Exp}(m_1)$ w.p. $p$, else $s + \mathrm{Exp}(m_2)$; $U(a, b)$; $\sum_j w_j D_j$ mixtures.
+
+   **3.2 Metrics and statistics.** $G_{ec} = N_{ok} / \sum_{r=1}^{N} T_r$ over all $N$ requests ($T_r$ = arrival to final completion); $\mu_{ec} = (N_{err} + N_{unfinished}) / N$; $\rho_{\mathrm{eff}}$ = busy time including ghost work over $[0, t_{last\,arrival}]$ divided by $K \cdot t_{last\,arrival}$; attempts/req; abort rate = aborts / attempts. Gates compare means over seeds. Each regime also reports the paired per-seed $G_{ec}$ difference of `exon-BPRG` vs every policy: mean, 95% t interval, paired t-test p, Wilcoxon signed-rank p, seeds won.
+
+   **3.3 Policies.**
+   - Shared baseline cadence: estimators become active after 50 completed (ok/err) attempts and refresh every 16 observations; aborts enter windows as right-censored durations. KM quantile = smallest duration where the discrete Kaplan-Meier completion CDF reaches $q$, entries sorted by (duration, observed before censored); $+\infty$ (no timer) if censoring keeps the CDF below $q$.
+   - `exon-BPRG`: `bprg.DefaultConfig()` (leak prior 0.50) fed outcome, elapsed, `t_on` on retries, and with observed telemetry $\hat\rho_0$ (`RhoIsEffective = true`) and `gamma_leak`. Ablations are the same config with one `Ablations` flag set.
+   - `NoReset`: $T_{ex} = +\infty$.
+   - `TailQuantileTB_p95` / `_p90`: KM $q$-quantile over the last $W = 200$ attempts; token bucket starting full at cap 10, $+0.10$ per completed attempt (capped), $-1$ per abort (may go negative); no timer while tokens $< 1$.
+   - `LubyRestart`: attempt $k$ (0-based) times out at $u_0 \cdot \mathrm{luby}(k+1)$, sequence $1,1,2,1,1,2,4,\dots$, with $u_0 = \max(0.001,\ \text{KM } p_{50})$ over $W = 200$.
+   - `LatOnlyEmpirical`: the BPRG engine itself (same 32-bin competing-risks KM estimator and jitter/probe timer sampler) with `NoGate1`, `NoLoadGuard`, `DeltaSep = 0`, `GammaSuper = GammaKeep = 1.005`, `DeltaSub = 0.005`; errors are fed as completions so it minimises $T_{ec}(\tau)$ only; no telemetry.
+   - `LoadAwareHedge`: restart (never parallel) at KM $p_{90}$ over $W = 250$, active only while $\hat\rho_0 < 0.70$; 5% of attempts are unbounded shadow probes.
+   - `AdaptiveOutlierBreaker`: $T_{ex} = +\infty$; Gradient2 + Envoy-style ejection. Per-replica EWMA latency and error rate ($\alpha = 0.05$); every 8 completions, when $\ge 5$ replicas have $\ge 16$ samples, a replica is ejected if its latency $> \max(med \cdot 5 \cdot \mathrm{clamp}(long/short, 0.5, 1),\ med + 0.050)$ or its error rate $> \max(\bar e + 2 s_e,\ 0.40)$; ejection lasts $48 \cdot 2^{strikes-1}$ completions (max $8\times$), at most 25% of the pool; 1% of picks probe uniformly.
+
+   **3.4 Regimes.** $N$ per seed, $\mu$, $T_{ok}$ (successful attempt), $T_{err}$ (failing attempt), $T_{on}$, $\rho_0$, $\gamma$; telemetry `observed` unless noted. Times in seconds.
+
+   | Regime | N | $\mu$ | $T_{ok}$ | $T_{err}$ | $T_{on}$ | $\rho_0$ | $\gamma$ |
+   |---|---:|---:|---|---|---:|---:|---:|
+   | R1_HeavyTail_GreyFailure | 2500 | 0.20 | LN(0.020, 0.35) | HExp(0.025; 0.40, 0.045, 0.700) | 0.002 | 0.25 | 0.05 |
+   | R2_FastFail_ErrorInversion | 2500 | 0.32 | LN(0.085, 0.75) | LN(0.007, 0.35) | 0.002 | 0.25 | 0.05 |
+   | R3_LightTail_HighOverhead | 2500 | 0.10 | Erlang(8, 0.020) | Erlang(4, 0.100) | 0.085 | 0.25 | 0.10 |
+   | R4_NonStationary_MultiPhase | 4×1000 | | R1 with $m_2 = 0.650$ → R2 → R3 → R6 with $\rho_0 = 0.72$ | | | | |
+   | R5_LeakyHighLoad_QueueStress | 2500 | 0.16 | LN(0.020, 0.45) | HExp(0.020; 0.45, 0.040, 0.340) | 0.003 | 0.72 | 0.65 |
+   | R6_HighLoad_PromptCancel | 2500 | 0.20 | LN(0.018, 0.35) | HExp(0.025; 0.35, 0.045, 0.650) | 0.002 | 0.75 | 0.05 |
+   | R7_Boundary_StickyReplica | 2500 | {0.85, 0.85, 0.01×6} per replica | LN(0.020, 0.30) | HExp(0.008; 0.50, 0.025, 0.095) | 0.004 | 0.25 | 0.05 |
+   | R8_Boundary_CorrelatedOutage | 2500 | 0.18 | LN(0.022, 0.35) | LN(0.055, 0.35) | 0.010 | 0.30 | 0.30 |
+   |  | | | + brownouts 0.08/s × 0.450 s | | | | |
+   | R9_Trimodal_DelayedInversion | 2500 | 0.25 | 0.35·LN(0.018, 0.20) + 0.65·LN(0.095, 0.20) | 0.70·LN(0.008, 0.20) + 0.30·LN(0.900, 0.25) | 0.004 | 0.25 | 0.05 |
+   | R10_NoTelemetry_SelfEst | 2500 | | R5, telemetry `none` | | | | |
+   | R11_NearSeparatrix_OverheadBarrier | 2500 | 0.10 | Γcv(0.030, 1.10) | Γcv(0.030, 1.10) | 0.0045 | 0.25 | 0.10 |
+   | Adv1_PureExp | 2000 | 0.10 | Exp(0.030) | Exp(0.030) | 0.005 | 0.25 | 0.10 |
+   | Adv2_NearSeparatrix | 2000 | | R11 phase | | | | |
+   | Adv3_JitterBracketSpike | 2500 | 0.25 | 0.75·U(0.008, 0.012) + 0.25·U(0.09, 0.11) | 0.78·U(0.015, 0.017) + 0.22·U(0.60, 0.80) | 0.002 | 0.25 | 0.05 |
+   | Adv4_ExtremeLeakCliff | 2500 | 0.20 | LN(0.020, 0.35) | 0.40·U(0.04, 0.06) + 0.60·U(0.40, 0.70) | 0.003 | 0.76 | 0.95 |
+   | Adv5_SubcritFirstOrder | 2000 | 0.65 | U(0.008, 0.012) | LN(0.150, 0.15) | 0.002 | 0.25 | 0.05 |
+   | Adv6_EfronLongRun | 4500 | 0.20 | U(0.005, 0.009) | 0.10·U(0.0035, 0.0045) + 0.90·U(0.95, 1.05) | 0.002 | 0.30 | 0.10 |
+   | Adv7_RapidFlip200 | 10×200 | | alternating grey / inversion, grey first: | | | | |
+   |  | | 0.20 | LN(0.015, 0.30) | 0.3·U(0.04, 0.06) + 0.7·U(0.4, 0.8) | 0.002 | 0.25 | 0.05 |
+   |  | | 0.25 | 0.65·U(0.03, 0.05) + 0.35·U(0.25, 0.45) | LN(0.008, 0.30) | 0.002 | 0.25 | 0.05 |
+
+   **3.5 Gates** (on `exon-BPRG` means over seeds):
    - `R1_HeavyTail_GreyFailure`: $G_{ec} \ge 21.0\,\text{s}^{-1}$ ($\ge 8\times$ `NoReset`), $\mu_{ec} \le 3.0\%$
    - `R2_FastFail_ErrorInversion`: `BLOCKED_INVERSION`, $\mu_{ec} \le \mu_{\mathrm{NoReset}} + 0.5\,\text{pp}$
    - `R3_LightTail_HighOverhead`: $G_{ec} \ge 0.97 \cdot G_{\mathrm{NoReset}}$, `attempts/req <= 1.02`
@@ -127,7 +177,29 @@ Using `controller-runtime` fake client (and `envtest` when `KUBEBUILDER_ASSETS` 
    - `R9_Trimodal_DelayedInversion`: $G_{ec} \ge 8.5\,\text{s}^{-1}$ (beats `LatOnly`, `LoadAwareHedge`), $\mu_{ec} \le 21.0\%$
    - `R10_NoTelemetry_SelfEst`: $\rho_{\mathrm{eff}} \le 0.72$, `attempts/req <= 1.05`, $G_{ec} \ge 1.70\,\text{s}^{-1}$ ($\ge 2.0\times$ `NoLoadGuard`)
    - `R11_NearSeparatrix_OverheadBarrier`: $G_{ec} \ge 0.97 \cdot G_{\mathrm{NoReset}}$, `attempts/req <= 1.10`
-   - `Adv1..Adv7`: `Adv1` `abort <= 0.02`; `Adv2` `abort <= 0.03`; `Adv3` $\mu_{ec} \le 0.10, G_{ec} \ge 25.0$; `Adv4` $\rho_{\mathrm{eff}} \le 0.78$; `Adv5` `SUBCRIT` $G_{ec} \ge 11.0, \mu_{ec} \le 16.0\%$; `Adv6` `0` false `BLOCKED_INVERSION` final modes; `Adv7` $G_{ec} \ge 9.0, \mu_{ec} \le \mu_{\mathrm{NoReset}}$.
+   - `Adv1_PureExp`: `abort <= 0.02`
+   - `Adv2_NearSeparatrix`: `abort <= 0.03`
+   - `Adv3_JitterBracketSpike`: $\mu_{ec} \le 0.10$, $G_{ec} \ge 25.0$
+   - `Adv4_ExtremeLeakCliff`: $\rho_{\mathrm{eff}} \le 0.78$, $G_{ec} \ge 0.95 \cdot G_{\mathrm{NoReset}}$
+   - `Adv5_SubcritFirstOrder`: modal final mode `SUBCRIT`, $G_{ec} \ge 11.0$, $\mu_{ec} \le 16.0\%$
+   - `Adv6_EfronLongRun`: `0` seeds ending in (false) `BLOCKED_INVERSION`, $G_{ec} \ge 45$, $\mu_{ec} \le 0.04$
+   - `Adv7_RapidFlip200`: $G_{ec} \ge 9.0$, $\mu_{ec} \le \mu_{\mathrm{NoReset}}$
+
+   **3.6 Interpretation choices** (where the canonical definition admits more than one reading, the most literal one was taken):
+   1. Distribution parameters are means (Erlang$(k, m)$ has mean $m$); HExp is a shifted two-branch mixture.
+   2. R7's $\langle T_{\mathrm{mix}} \rangle$ uses $\mu$ averaged over replicas, so the offered load is $\rho_0$ under uniform routing.
+   3. Replica choice is uniform per attempt, retries included; there is no exclude-tried-replica rule.
+   4. Brownouts are tested at the dispatch instant (after any rebind delay); the failed attempt keeps its own sampled demand plus the remaining outage.
+   5. $\hat\rho_0$ is computed over attempt completions (ok and err; aborts do not complete) and refreshed before every observation; it starts at the run start, so the first estimates include the cold, empty pool.
+   6. $\rho_{\mathrm{eff}}$ is measured over $[0, t_{last\,arrival}]$; the drain after the last arrival is excluded, which reads slightly below $\rho_0$ for `NoReset` at high load.
+   7. All governors (BPRG, ablations, LatOnly) use `bprg.DefaultConfig()`, i.e. leak prior 0.50 when no `gamma_leak` is passed.
+   8. Baseline token bucket starts full; `LoadAwareHedge` treats a missing $\hat\rho_0$ (telemetry `none`) as 0.
+   9. `AdaptiveOutlierBreaker`: `long_rtt` is an $\alpha = 1/600$ EWMA; `min_all_samples` is read as the minimum number of eligible replicas (5); cooldown is counted in global completions.
+   10. `LatOnlyEmpirical` keeps one residual deviation: `pkg/bprg` hard-codes a 1.06 improvement bar for an already-active timer below the separatrix (`governor.go`, `gammaReq = 1.06`), which no `Config` field overrides, so the canonical "best $T_{ec}$ = $t_0/1.005$" holds only while $cv^2 > 1$.
+   11. Adversarial workloads use `observed` telemetry (the canonical table gives no mode for them).
+   12. `Adv5` keeps its pre-existing `SUBCRIT` modal-mode gate in addition to the canonical $G_{ec}$ / $\mu_{ec}$ gates.
+
+   **3.7 Known failing gates.** Under these definitions `R10` ($G_{ec} \ge 1.70$), `Adv1`, `Adv2` and `Adv4` ($0.95\times$ `NoReset`) fail, so `make simbench` exits 1. The gates are kept as written; the data and diagnosis are in README § Simulation benchmark.
 4. **Multi-Arch Build Sanity:**
    - `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...`
    - `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...`

@@ -34,11 +34,12 @@ const (
 var PolicyNames = []string{PolBPRG, PolNoReset, PolTQ95, PolTQ90, PolLuby, PolLatOnly, PolHedge, PolBreaker,
 	PolNoGate1, PolNoOverhead, PolPureExp, PolNoLoad}
 
-// NewPolicy instantiates a fresh policy for one run.
+// NewPolicy instantiates a fresh policy for one run. Governors run with
+// bprg.DefaultConfig (plus the ablation flag); policy-internal randomness
+// (timer jitter, shadow probes, AOB probes) has its own per-seed stream.
 func NewPolicy(name string, reg *Regime, seed uint64) Policy {
 	k := reg.Work.K
 	cfg := bprg.DefaultConfig()
-	cfg.DefaultLeakPrior = reg.LeakPrior
 	gseed := mix(seed, 0xB9, 0)
 	switch name {
 	case PolBPRG:
@@ -64,11 +65,11 @@ func NewPolicy(name string, reg *Regime, seed uint64) Policy {
 	case PolLuby:
 		return NewLubyRestart(k)
 	case PolLatOnly:
-		return NewLatOnlyEmpirical(k)
+		return NewLatOnlyEmpirical(k, gseed)
 	case PolHedge:
-		return NewLoadAwareHedge(k)
+		return NewLoadAwareHedge(k, gseed)
 	case PolBreaker:
-		return NewAdaptiveOutlierBreaker(k)
+		return NewAdaptiveOutlierBreaker(k, gseed)
 	}
 	panic("unknown policy " + name)
 }
@@ -153,6 +154,8 @@ type RegimeReport struct {
 	Name        string       `json:"name"`
 	Desc        string       `json:"description"`
 	Adversarial bool         `json:"adversarial"`
+	Seeds       int          `json:"seeds"`
+	Requests    int          `json:"requests_per_seed"`
 	Policies    []*Summary   `json:"policies"`
 	Gates       []GateResult `json:"gates"`
 	Comparisons []Comparison `json:"comparisons"`
@@ -163,6 +166,7 @@ type RegimeReport struct {
 // Report is the full benchmark result.
 type Report struct {
 	Seeds    int             `json:"seeds"`
+	AdvSeeds int             `json:"adversarial_seeds"`
 	BaseSeed uint64          `json:"base_seed"`
 	K        int             `json:"k"`
 	Regimes  []*RegimeReport `json:"regimes"`
@@ -171,7 +175,10 @@ type Report struct {
 
 // Options selects what to run.
 type Options struct {
-	Seeds       int
+	Seeds int // R1..R11 (canonical 24)
+	// AdvSeeds is the seed count for Adv1..Adv7; 0 means Seeds/2
+	// (canonical 12), at least 2.
+	AdvSeeds    int
 	BaseSeed    uint64
 	Adversarial bool
 	Only        []string // regime name prefixes (e.g. "R1", "Adv3"); empty = all
@@ -197,6 +204,9 @@ func selected(name string, only []string) bool {
 func Bench(opts Options) *Report {
 	if opts.Seeds <= 0 {
 		opts.Seeds = 24
+	}
+	if opts.AdvSeeds <= 0 {
+		opts.AdvSeeds = max(2, opts.Seeds/2)
 	}
 	if opts.BaseSeed == 0 {
 		opts.BaseSeed = BaseSeed
@@ -226,11 +236,17 @@ func Bench(opts Options) *Report {
 	type job struct {
 		ri, pi, seed int
 	}
+	nSeeds := func(r *Regime) int {
+		if r.Adversarial {
+			return opts.AdvSeeds
+		}
+		return opts.Seeds
+	}
 	results := make([][][]Result, len(regimes))
 	for i := range results {
 		results[i] = make([][]Result, len(pols))
 		for j := range results[i] {
-			results[i][j] = make([]Result, opts.Seeds)
+			results[i][j] = make([]Result, nSeeds(regimes[i]))
 		}
 	}
 	jobs := make(chan job)
@@ -249,7 +265,7 @@ func Bench(opts Options) *Report {
 	}
 	for ri := range regimes {
 		for pi := range pols {
-			for s := 0; s < opts.Seeds; s++ {
+			for s := 0; s < nSeeds(regimes[ri]); s++ {
 				jobs <- job{ri, pi, s}
 			}
 		}
@@ -257,9 +273,10 @@ func Bench(opts Options) *Report {
 	close(jobs)
 	wg.Wait()
 
-	rep := &Report{Seeds: opts.Seeds, BaseSeed: opts.BaseSeed, K: 8, Pass: true}
+	rep := &Report{Seeds: opts.Seeds, AdvSeeds: opts.AdvSeeds, BaseSeed: opts.BaseSeed, K: K, Pass: true}
 	for ri, reg := range regimes {
-		rr := &RegimeReport{Name: reg.Name, Desc: reg.Desc, Adversarial: reg.Adversarial, byName: map[string]*Summary{}}
+		rr := &RegimeReport{Name: reg.Name, Desc: reg.Desc, Adversarial: reg.Adversarial,
+			Seeds: nSeeds(reg), Requests: reg.Work.NReq(), byName: map[string]*Summary{}}
 		for pi, name := range pols {
 			s := &Summary{Policy: name, Modes: map[string]int{}}
 			for _, res := range results[ri][pi] {
@@ -417,16 +434,26 @@ func attachGates(rs []*Regime) {
 			gRatio("G_ec", fG, PolNoReset, 0.97, 0, "G_ec >= 0.97x NoReset"),
 			gAtMost("attempts/req", fAtt, 1.10),
 		},
-		"Adv1_BurstyLightTail":       {gAtMost("abort rate", fAb, 0.02)},
-		"Adv2_SlowDrift":             {gAtMost("abort rate", fAb, 0.03)},
-		"Adv3_ErrorBurstStorm":       {gAtMost("mu_ec", fMu, 0.10), gAtLeast("G_ec", fG, 25.0)},
-		"Adv4_LoadSurgeLeaky":        {gAtMost("rho_eff", fRho, 0.78)},
-		"Adv5_SubcriticalSlowErrors": {gModalMode("SUBCRIT"), gAtLeast("G_ec", fG, 11.0), gAtMost("mu_ec", fMu, 0.16)},
-		"Adv6_RareFastErrors": {{Desc: "no seed ends in (false) BLOCKED_INVERSION", Check: func(m map[string]*Summary) (bool, string) {
-			n := m[PolBPRG].Modes["BLOCKED_INVERSION"]
-			return n == 0, fmt.Sprintf("%d seeds, modes %v", n, m[PolBPRG].Modes)
-		}}},
-		"Adv7_ParetoTailSlowErrors": {
+		"Adv1_PureExp":        {gAtMost("abort rate", fAb, 0.02)},
+		"Adv2_NearSeparatrix": {gAtMost("abort rate", fAb, 0.03)},
+		"Adv3_JitterBracketSpike": {
+			gAtMost("mu_ec", fMu, 0.10),
+			gAtLeast("G_ec", fG, 25.0),
+		},
+		"Adv4_ExtremeLeakCliff": {
+			gAtMost("rho_eff", fRho, 0.78),
+			gRatio("G_ec", fG, PolNoReset, 0.95, 0, "G_ec >= 0.95x NoReset"),
+		},
+		"Adv5_SubcritFirstOrder": {gModalMode("SUBCRIT"), gAtLeast("G_ec", fG, 11.0), gAtMost("mu_ec", fMu, 0.16)},
+		"Adv6_EfronLongRun": {
+			{Desc: "no seed ends in (false) BLOCKED_INVERSION", Check: func(m map[string]*Summary) (bool, string) {
+				n := m[PolBPRG].Modes["BLOCKED_INVERSION"]
+				return n == 0, fmt.Sprintf("%d seeds, modes %v", n, m[PolBPRG].Modes)
+			}},
+			gAtLeast("G_ec", fG, 45.0),
+			gAtMost("mu_ec", fMu, 0.04),
+		},
+		"Adv7_RapidFlip200": {
 			gAtLeast("G_ec", fG, 9.0),
 			gNotWorse("mu_ec", fMu, PolNoReset, 0, "mu_ec <= mu_NoReset"),
 		},

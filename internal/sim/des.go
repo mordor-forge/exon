@@ -1,8 +1,10 @@
-// Package sim is a paired common-random-numbers (CRN) discrete-event
-// simulator of an M/G/1xK replica pool (K FCFS single-server replicas fed by
-// Poisson arrivals through an L7 proxy). It replays identical arrival,
-// service, outcome and routing draws for every policy so that per-seed
-// differences are attributable to the policy alone.
+// Package sim is the canonical paired common-random-numbers (CRN)
+// discrete-event simulator of an M/G/1xK replica pool (K FCFS single-server
+// replicas fed by Poisson arrivals through an L7 proxy), as specified in
+// docs/spec/ACCEPTANCE_TESTS.md Tier 5. For a given (regime, seed) it
+// replays identical arrival, replica-choice, error, service-time, rebind
+// and brownout draws for every policy, so per-seed differences are
+// attributable to the policy alone.
 package sim
 
 import (
@@ -31,44 +33,89 @@ type AttemptEvent struct {
 	Elapsed float64 // dispatch -> end, includes queueing (what a proxy sees)
 	HasTOn  bool
 	TOn     float64 // rebind overhead paid before this attempt
-	Hedge   bool
 }
 
-// Policy decides timers, hedges and routing. Policies are single-threaded.
+// Policy decides attempt timers and routing. Policies are single-threaded.
 type Policy interface {
 	Name() string
-	// Timeout returns the abort timer for attempt (0-based) or ok=false.
+	// Timeout returns the abort timer for attempt (0-based) or ok=false
+	// (T_ex = +Inf).
 	Timeout(now float64, attempt int) (float64, bool)
-	// AllowRetry is consulted when a timer fires; false keeps waiting.
-	AllowRetry(now float64) bool
-	// Hedge returns a hedge delay for a new request or ok=false.
-	Hedge(now float64) (float64, bool)
-	// Pick chooses a replica given a bitmask of excluded replicas.
-	Pick(now float64, excluded uint64, u float64) int
+	// Pick chooses a replica from the attempt's CRN uniform u.
+	Pick(now, u float64) int
 	Observe(ev AttemptEvent)
-	Telemetry(now, rho float64)
+	// Telemetry delivers the "observed" side channel right before each
+	// Observe: rolling cluster utilization and the true leak fraction.
+	Telemetry(now, rho, gammaLeak float64)
 	MaxAttempts() int
 	// FinalMode reports the governor mode at the end ("" for baselines).
 	FinalMode() string
 }
 
-// Sampler draws an attempt's service demand and outcome.
-type Sampler func(r *Rand, replica int, t float64) (svc float64, ok bool)
+// Phase is one stationary segment of a workload: N requests arriving as a
+// Poisson process at rate rho0*K/<T_mix>.
+type Phase struct {
+	N int
+	// Mu is the per-attempt error probability; MuReplica, when set,
+	// overrides it per replica (R7).
+	Mu        float64
+	MuReplica []float64
+	Tf, Ts    Dist    // service demand of successful / failing attempts
+	TOn       float64 // mean rebind overhead before a re-dispatch (s)
+	Rho0      float64 // offered base utilization
+	Gamma     float64 // fraction of aborted remaining work that keeps running
+}
+
+// mu returns the error probability on replica i.
+func (p *Phase) mu(i int) float64 {
+	if p.MuReplica != nil {
+		return p.MuReplica[i]
+	}
+	return p.Mu
+}
+
+// MeanMix is <T_mix>: the mean attempt service demand averaged over
+// replicas (uniform routing).
+func (p *Phase) MeanMix(k int) float64 {
+	s := 0.0
+	for i := 0; i < k; i++ {
+		m := p.mu(i)
+		s += (1-m)*p.Tf.Mean() + m*p.Ts.Mean()
+	}
+	return s / float64(k)
+}
+
+// Lambda is the phase arrival rate rho0*K/<T_mix>.
+func (p *Phase) Lambda(k int) float64 { return p.Rho0 * float64(k) / p.MeanMix(k) }
+
+// Brownout is a correlated pool-wide outage process (R8): outage windows
+// [ot, ot+Dur) start as a Poisson process of rate Rate. An attempt
+// dispatched inside a window fails and is delayed until the window ends.
+type Brownout struct {
+	Rate, Dur float64
+}
 
 // Workload fully describes a simulated regime (everything but the policy).
 type Workload struct {
-	K         int
-	Lambda    func(t float64) float64 // arrival rate (requests/s)
-	LambdaMax float64                 // thinning bound for Lambda
-	Duration  float64                 // arrival window (s); measured after Warmup
-	Warmup    float64
-	Sample    Sampler
-	TOn       float64 // mean rebind overhead before a retry (s)
-	Leak      float64 // fraction of aborted remaining work that keeps running
-	// Telemetry: poll true utilization every PollEvery (s) when HasTelemetry.
-	HasTelemetry bool
-	PollEvery    float64
+	K      int
+	Phases []Phase
+	// Observed enables the "observed" telemetry side channel (rolling
+	// 100-completion utilization + gamma_leak); false is "none".
+	Observed bool
+	Brownout *Brownout
 }
+
+// NReq is the total number of requests.
+func (w *Workload) NReq() int {
+	n := 0
+	for _, p := range w.Phases {
+		n += p.N
+	}
+	return n
+}
+
+// RhoWindow is the number of completions in the rolling utilization window.
+const RhoWindow = 100
 
 // Result aggregates one (workload, policy, seed) run.
 type Result struct {
@@ -83,7 +130,6 @@ type Result struct {
 	Window       float64
 	K            int
 	FinalMode    string
-	ModeCounts   map[string]int
 	p99Latencies []float64
 }
 
@@ -96,7 +142,7 @@ func (r Result) Gec() float64 {
 	return float64(r.OkRequests) / r.SumLatency
 }
 
-// MuEc is the end-to-end error rate.
+// MuEc is the end-to-end error rate (unfinished requests count as errors).
 func (r Result) MuEc() float64 {
 	if r.Requests == 0 {
 		return 0
@@ -104,7 +150,8 @@ func (r Result) MuEc() float64 {
 	return float64(r.ErrRequests+r.Unfinished) / float64(r.Requests)
 }
 
-// RhoEff is the measured utilization including leaked work.
+// RhoEff is the measured utilization (including leaked work) over the
+// arrival window [0, last arrival].
 func (r Result) RhoEff() float64 {
 	if r.Window <= 0 || r.K == 0 {
 		return 0
@@ -112,7 +159,7 @@ func (r Result) RhoEff() float64 {
 	return r.BusyTime / (r.Window * float64(r.K))
 }
 
-// AttemptsPerReq is the mean number of attempts (incl. hedges) per request.
+// AttemptsPerReq is the mean number of attempts per request.
 func (r Result) AttemptsPerReq() float64 {
 	if r.Requests == 0 {
 		return 0
@@ -142,12 +189,7 @@ func (r Result) P99Latency() float64 { return quantile(r.p99Latencies, 0.99) }
 // --- randomness ---------------------------------------------------------------
 
 // Rand is a small deterministic generator (Xoshiro256++ via bprg).
-type Rand struct {
-	r bprg.DeterministicRng
-	// reqU is a uniform keyed on the request only (shared by all of its
-	// attempts); see RequestUniform.
-	reqU float64
-}
+type Rand struct{ r bprg.DeterministicRng }
 
 // NewRand seeds a generator.
 func NewRand(seed uint64) *Rand {
@@ -159,15 +201,6 @@ func NewRand(seed uint64) *Rand {
 // Float64 in [0, 1).
 func (r *Rand) Float64() float64 { return r.r.Float64() }
 
-// RequestUniform is a uniform in [0, 1) shared by every attempt of the
-// same request (CRN stream mix(seed, reqID, 1)). Samplers whose outcome is
-// independent of service time may use it for the outcome coin: each
-// policy's marginal error rate is unchanged, but the Monte-Carlo noise that
-// re-drawing the coin on a retry adds to paired mu_ec comparisons vanishes.
-// It must not be used when the outcome is correlated with latency, since a
-// retry would then inherit the aborted attempt's slow/error class.
-func (r *Rand) RequestUniform() float64 { return r.reqU }
-
 // Norm is a standard normal variate (Box-Muller).
 func (r *Rand) Norm() float64 {
 	u1 := r.Float64()
@@ -177,23 +210,45 @@ func (r *Rand) Norm() float64 {
 	return math.Sqrt(-2*math.Log(u1)) * math.Cos(2*math.Pi*r.Float64())
 }
 
-// LogNormal with the given median and log-sd.
-func (r *Rand) LogNormal(median, sigma float64) float64 {
-	return median * math.Exp(sigma*r.Norm())
-}
-
 // Exp with the given mean.
 func (r *Rand) Exp(mean float64) float64 { return -mean * math.Log(1-r.Float64()) }
 
-// Pareto with scale xm and shape alpha.
-func (r *Rand) Pareto(xm, alpha float64) float64 {
-	return xm / math.Pow(1-r.Float64(), 1/alpha)
+// Gamma draws a Gamma(shape, scale) variate (Marsaglia-Tsang; shape < 1 via
+// the U^(1/shape) boost).
+func (r *Rand) Gamma(shape, scale float64) float64 {
+	if shape < 1 {
+		u := r.Float64()
+		for u <= 1e-300 {
+			u = r.Float64()
+		}
+		return r.Gamma(shape+1, scale) * math.Pow(u, 1/shape)
+	}
+	d := shape - 1.0/3
+	c := 1 / math.Sqrt(9*d)
+	for {
+		x := r.Norm()
+		v := 1 + c*x
+		if v <= 0 {
+			continue
+		}
+		v = v * v * v
+		u := r.Float64()
+		if u < 1-0.0331*x*x*x*x || math.Log(u) < 0.5*x*x+d*(1-v+math.Log(v)) {
+			return d * v * scale
+		}
+	}
 }
 
 func mix(a, b, c uint64) uint64 {
 	s := a ^ (b * 0x9E3779B97F4A7C15) ^ (c * 0xC2B2AE3D27D4EB4F)
 	return bprg.SplitMix64(&s)
 }
+
+// CRN stream identifiers (third argument of mix for per-run streams).
+const (
+	streamArrivals uint64 = 1
+	streamBrownout uint64 = 3
+)
 
 // --- event machinery ------------------------------------------------------------
 
@@ -204,8 +259,6 @@ const (
 	evDispatch
 	evServiceEnd
 	evTimer
-	evHedge
-	evPoll
 )
 
 type event struct {
@@ -238,17 +291,13 @@ func (h *eventHeap) Pop() any {
 }
 
 type request struct {
-	id        uint64
-	arrival   float64
-	measured  bool
-	done      bool
-	attempts  int // attempts dispatched (incl. hedges)
-	inflight  []*attempt
-	excluded  uint64
-	lastTOn   float64
-	hasTOn    bool
-	hedgeUsed bool
-	reqU      float64
+	id       uint64
+	phase    *Phase
+	arrival  float64
+	done     bool
+	attempts int
+	lastTOn  float64
+	hasTOn   bool
 }
 
 type attempt struct {
@@ -256,24 +305,24 @@ type attempt struct {
 	idx       int
 	replica   int
 	dispatch  float64
-	svc       float64
+	svc       float64 // s_work
 	ok        bool
 	started   bool
-	cancelled bool // aborted/lost; remaining is leak work
+	cancelled bool // aborted; remaining is leak work
 	finished  bool
-	hedge     bool
 	timerVer  uint64
 }
 
 type server struct {
-	queue   []*attempt
-	busy    bool
-	cur     *attempt
-	end     float64
-	ver     uint64
-	ghost   bool // current work is leaked work of a cancelled attempt
-	startAt float64
+	queue []*attempt
+	busy  bool
+	cur   *attempt
+	end   float64
+	ver   uint64
+	ghost bool // current work is leaked work of a cancelled attempt
 }
+
+type completionMark struct{ t, busy float64 }
 
 type simulator struct {
 	w      *Workload
@@ -288,12 +337,22 @@ type simulator struct {
 	busyCount  int
 	lastT      float64
 	busyTotal  float64 // whole-run integral
-	busyWindow float64 // integral inside the measurement window
-	pollBusy   float64
-	pollT      float64
-	measEnd    float64
+	busyWindow float64 // integral inside [0, last arrival]
+	winEnd     float64
 	lat        []float64
-	measured   []*request
+	reqs       []*request
+
+	// Rolling utilization over the last RhoWindow completions (ring of
+	// RhoWindow+1 marks; mark 0 is the run start).
+	marks  []completionMark
+	mHead  int
+	mCount int
+
+	// Brownout windows, generated lazily in time order from their own
+	// CRN stream so every policy sees the same outages.
+	boRng    *Rand
+	boStarts []float64
+	boNext   float64
 }
 
 func (s *simulator) push(e *event) {
@@ -307,44 +366,42 @@ func (s *simulator) advance(t float64) {
 	if t > s.lastT {
 		dt := t - s.lastT
 		s.busyTotal += float64(s.busyCount) * dt
-		lo, hi := max(s.lastT, s.w.Warmup), min(t, s.measEnd)
-		if hi > lo {
-			s.busyWindow += float64(s.busyCount) * (hi - lo)
+		if hi := min(t, s.winEnd); hi > s.lastT {
+			s.busyWindow += float64(s.busyCount) * (hi - s.lastT)
 		}
 		s.lastT = t
 	}
 	s.now = t
 }
 
-// Run simulates one seed of w under p.
+// Run simulates one seed of w under p. Every request is measured (no
+// warmup is discarded); the run ends when the last request finishes.
 func Run(w *Workload, p Policy, seed uint64) Result {
 	s := &simulator{w: w, p: p, seed: seed, srv: make([]server, w.K)}
-	s.measEnd = w.Warmup + w.Duration
 	s.res.K = w.K
-	s.res.Window = w.Duration
-	// Arrivals by thinning a homogeneous Poisson process (CRN stream 1).
-	arr := NewRand(mix(seed, 1, 0))
+	s.marks = make([]completionMark, RhoWindow+1)
+	s.mCount = 1 // run-start anchor (0, 0)
+	if w.Brownout != nil {
+		s.boRng = NewRand(mix(seed, 0, streamBrownout))
+		s.boNext = s.boRng.Exp(1 / w.Brownout.Rate)
+	}
+	arr := NewRand(mix(seed, 0, streamArrivals))
 	t := 0.0
 	var id uint64
-	for {
-		t += arr.Exp(1 / w.LambdaMax)
-		if t >= s.measEnd {
-			break
+	for pi := range w.Phases {
+		ph := &w.Phases[pi]
+		lambda := ph.Lambda(w.K)
+		for i := 0; i < ph.N; i++ {
+			t += arr.Exp(1 / lambda)
+			id++
+			r := &request{id: id, phase: ph, arrival: t}
+			s.reqs = append(s.reqs, r)
+			s.push(&event{t: t, kind: evArrival, req: r})
 		}
-		if arr.Float64()*w.LambdaMax > w.Lambda(t) {
-			continue
-		}
-		id++
-		r := &request{id: id, arrival: t, measured: t >= w.Warmup, reqU: NewRand(mix(seed, id, 1)).Float64()}
-		if r.measured {
-			s.measured = append(s.measured, r)
-		}
-		s.push(&event{t: t, kind: evArrival, req: r})
 	}
-	if w.HasTelemetry && w.PollEvery > 0 {
-		s.push(&event{t: w.PollEvery, kind: evPoll})
-	}
-	hardStop := s.measEnd + 20*w.Duration + 600
+	s.winEnd = t
+	s.res.Window = t
+	hardStop := 20*t + 600
 	for s.events.Len() > 0 {
 		e := heap.Pop(&s.events).(*event)
 		if e.t > hardStop {
@@ -353,36 +410,19 @@ func Run(w *Workload, p Policy, seed uint64) Result {
 		s.advance(e.t)
 		switch e.kind {
 		case evArrival:
-			s.startAttempt(e.req, false)
-			if d, ok := s.p.Hedge(s.now); ok {
-				s.push(&event{t: s.now + d, kind: evHedge, req: e.req})
-			}
+			s.startAttempt(e.req)
 		case evDispatch:
 			s.enqueue(e.att)
 		case evServiceEnd:
 			s.serviceEnd(e.srv, e.ver)
 		case evTimer:
 			s.timer(e.att, e.ver)
-		case evHedge:
-			r := e.req
-			if !r.done && !r.hedgeUsed && r.attempts < s.p.MaxAttempts() {
-				r.hedgeUsed = true
-				s.startAttempt(r, true)
-			}
-		case evPoll:
-			busy := s.busyTotal - s.pollBusy
-			rho := busy / (float64(w.K) * (s.now - s.pollT))
-			s.pollBusy, s.pollT = s.busyTotal, s.now
-			s.p.Telemetry(s.now, rho)
-			if s.now < s.measEnd || s.pending() {
-				s.push(&event{t: s.now + w.PollEvery, kind: evPoll})
-			}
 		}
 	}
 	// Requests still open at the hard stop count as failures whose latency
 	// runs until the stop.
 	end := min(s.now, hardStop)
-	for _, r := range s.measured {
+	for _, r := range s.reqs {
 		if !r.done {
 			s.res.Requests++
 			s.res.Unfinished++
@@ -395,40 +435,70 @@ func Run(w *Workload, p Policy, seed uint64) Result {
 	return s.res
 }
 
-func (s *simulator) pending() bool {
-	for _, e := range s.events {
-		if e.kind != evPoll {
-			return true
-		}
+// outageEnd returns the end of the outage covering t, or 0 when t is
+// outside every brownout window. Overlapping windows merge into one
+// outage (their union). Windows are generated lazily, in order, from the
+// brownout stream, so every policy sees the same outages.
+func (s *simulator) outageEnd(t float64) float64 {
+	if s.w.Brownout == nil {
+		return 0
 	}
-	return false
+	dur := s.w.Brownout.Dur
+	for s.boNext <= t {
+		s.boStarts = append(s.boStarts, s.boNext)
+		s.boNext += s.boRng.Exp(1 / s.w.Brownout.Rate)
+	}
+	i := len(s.boStarts) - 1
+	for i >= 0 && s.boStarts[i] > t {
+		i--
+	}
+	// Equal-length windows: the latest start <= t has the latest end.
+	if i < 0 || t >= s.boStarts[i]+dur {
+		return 0
+	}
+	end := s.boStarts[i] + dur
+	for j := i + 1; ; j++ {
+		if j == len(s.boStarts) {
+			if s.boNext >= end {
+				break
+			}
+			s.boStarts = append(s.boStarts, s.boNext)
+			s.boNext += s.boRng.Exp(1 / s.w.Brownout.Rate)
+		}
+		if s.boStarts[j] >= end {
+			break
+		}
+		end = max(end, s.boStarts[j]+dur)
+	}
+	return end
 }
 
 // startAttempt draws the CRN attempt and dispatches it after any rebind
-// overhead.
-func (s *simulator) startAttempt(r *request, hedge bool) {
+// overhead. Per-attempt stream mix(seed, reqID, idx+2), drawn in fixed
+// order: replica pick, rebind jitter, error coin, service demand.
+func (s *simulator) startAttempt(r *request) {
 	idx := r.attempts
 	r.attempts++
-	if r.measured {
-		s.res.Attempts++
-	}
+	s.res.Attempts++
+	ph := r.phase
 	rng := NewRand(mix(s.seed, r.id, uint64(idx)+2))
-	rng.reqU = r.reqU
 	uPick := rng.Float64()
 	uTOn := rng.Float64()
-	if r.excluded == (uint64(1)<<s.w.K)-1 {
-		r.excluded = 0
+	uErr := rng.Float64()
+	rep := s.p.Pick(s.now, uPick)
+	ok := uErr >= ph.mu(rep)
+	var svc float64
+	if ok {
+		svc = ph.Tf.Sample(rng)
+	} else {
+		svc = ph.Ts.Sample(rng)
 	}
-	rep := s.p.Pick(s.now, r.excluded, uPick)
-	r.excluded |= 1 << rep
-	svc, ok := s.w.Sample(rng, rep, s.now)
-	a := &attempt{req: r, idx: idx, replica: rep, svc: svc, ok: ok, hedge: hedge}
+	a := &attempt{req: r, idx: idx, replica: rep, svc: svc, ok: ok}
 	delay := 0.0
-	if idx > 0 && !hedge {
-		delay = s.w.TOn * (0.5 + uTOn) // mean TOn, +-50%
+	if idx > 0 { // first_try_free: only re-dispatches pay T_on
+		delay = ph.TOn * (0.8 + 0.4*uTOn)
 		r.lastTOn, r.hasTOn = delay, true
 	}
-	r.inflight = append(r.inflight, a)
 	a.dispatch = s.now + delay
 	if delay > 0 {
 		s.push(&event{t: a.dispatch, kind: evDispatch, att: a})
@@ -441,9 +511,15 @@ func (s *simulator) enqueue(a *attempt) {
 	if a.req.done || a.cancelled {
 		return
 	}
-	if tau, ok := s.p.Timeout(s.now, a.idx); ok && !a.hedge && a.idx+1 < s.p.MaxAttempts() {
-		a.timerVer++
-		s.push(&event{t: s.now + tau, kind: evTimer, att: a, ver: a.timerVer})
+	if end := s.outageEnd(s.now); end > 0 {
+		a.svc += end - s.now
+		a.ok = false
+	}
+	if a.idx+1 < s.p.MaxAttempts() {
+		if tau, ok := s.p.Timeout(s.now, a.idx); ok {
+			a.timerVer++
+			s.push(&event{t: s.now + tau, kind: evTimer, att: a, ver: a.timerVer})
+		}
 	}
 	sv := &s.srv[a.replica]
 	sv.queue = append(sv.queue, a)
@@ -461,14 +537,15 @@ func (s *simulator) startNext(i int) {
 		work := a.svc
 		ghost := false
 		if a.cancelled {
-			work = s.w.Leak * a.svc
+			// Aborted while queued: a ghost job of gamma*s_work.
+			work = a.req.phase.Gamma * a.svc
 			ghost = true
 			if work <= 0 {
 				continue
 			}
 		}
 		a.started = true
-		sv.busy, sv.cur, sv.ghost, sv.startAt = true, a, ghost, s.now
+		sv.busy, sv.cur, sv.ghost = true, a, ghost
 		sv.end = s.now + work
 		sv.ver++
 		s.busyCount++
@@ -495,55 +572,65 @@ func (s *simulator) serviceEnd(i int, ver uint64) {
 func (s *simulator) complete(a *attempt) {
 	a.finished = true
 	r := a.req
+	s.markCompletion()
 	oc := Err
 	if a.ok {
 		oc = Ok
 	}
 	s.observe(a, oc, s.now-a.dispatch)
-	if r.done {
-		return
-	}
 	r.done = true
-	// Cancel losing hedges.
-	for _, o := range r.inflight {
-		if o != a && !o.finished && !o.cancelled {
-			s.cancel(o)
-			s.observe(o, Abort, s.now-o.dispatch)
-		}
-	}
-	if r.measured {
-		s.res.Requests++
-		lat := s.now - r.arrival
-		s.res.SumLatency += lat
-		s.lat = append(s.lat, lat)
-		if a.ok {
-			s.res.OkRequests++
-		} else {
-			s.res.ErrRequests++
-		}
+	s.res.Requests++
+	lat := s.now - r.arrival
+	s.res.SumLatency += lat
+	s.lat = append(s.lat, lat)
+	if a.ok {
+		s.res.OkRequests++
+	} else {
+		s.res.ErrRequests++
 	}
 }
 
+// markCompletion records (now, busy integral) for the rolling window.
+func (s *simulator) markCompletion() {
+	s.mHead = (s.mHead + 1) % len(s.marks)
+	s.marks[s.mHead] = completionMark{s.now, s.busyTotal}
+	if s.mCount < len(s.marks) {
+		s.mCount++
+	}
+}
+
+// rhoObs is min(0.95, busy / (K * dt)) over the last RhoWindow completions
+// (or since the run start while fewer have happened).
+func (s *simulator) rhoObs() (float64, bool) {
+	oldest := s.marks[(s.mHead-(s.mCount-1)+len(s.marks))%len(s.marks)]
+	dt := s.now - oldest.t
+	if dt <= 0 {
+		return 0, false
+	}
+	return min(0.95, (s.busyTotal-oldest.busy)/(float64(s.w.K)*dt)), true
+}
+
 func (s *simulator) observe(a *attempt, oc Outcome, elapsed float64) {
-	ev := AttemptEvent{Now: s.now, Replica: a.replica, Attempt: a.idx, Outcome: oc, Elapsed: elapsed, Hedge: a.hedge}
-	if a.idx > 0 && !a.hedge && a.req.hasTOn {
+	if s.w.Observed {
+		if rho, ok := s.rhoObs(); ok {
+			s.p.Telemetry(s.now, rho, a.req.phase.Gamma)
+		}
+	}
+	ev := AttemptEvent{Now: s.now, Replica: a.replica, Attempt: a.idx, Outcome: oc, Elapsed: elapsed}
+	if a.idx > 0 && a.req.hasTOn {
 		ev.HasTOn, ev.TOn = true, a.req.lastTOn
 	}
 	s.p.Observe(ev)
 }
 
-// cancel aborts an attempt: queued work leaks Leak*svc when dequeued,
-// in-service work keeps running for Leak*remaining.
+// cancel aborts an attempt. Queued work leaves a ghost job of gamma*s_work
+// when dequeued; in-service work keeps running for gamma*rem with
+// rem = (t_start + s_work) - t_abort.
 func (s *simulator) cancel(a *attempt) {
 	a.cancelled = true
-	if a.req.measured {
-		s.res.Aborts++
-	}
+	s.res.Aborts++
 	if !a.started {
-		if s.now < a.dispatch { // still paying rebind overhead
-			return
-		}
-		return // stays queued; startNext serves only the leaked fraction
+		return
 	}
 	sv := &s.srv[a.replica]
 	if sv.cur != a || !sv.busy {
@@ -551,7 +638,7 @@ func (s *simulator) cancel(a *attempt) {
 	}
 	remaining := sv.end - s.now
 	sv.ghost = true
-	sv.end = s.now + s.w.Leak*remaining
+	sv.end = s.now + a.req.phase.Gamma*remaining
 	sv.ver++
 	s.push(&event{t: sv.end, kind: evServiceEnd, srv: a.replica, ver: sv.ver})
 }
@@ -561,12 +648,9 @@ func (s *simulator) timer(a *attempt, ver uint64) {
 	if ver != a.timerVer || r.done || a.finished || a.cancelled {
 		return
 	}
-	if !s.p.AllowRetry(s.now) {
-		return
-	}
 	s.cancel(a)
 	s.observe(a, Abort, s.now-a.dispatch)
 	if r.attempts < s.p.MaxAttempts() {
-		s.startAttempt(r, false)
+		s.startAttempt(r)
 	}
 }
