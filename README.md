@@ -489,7 +489,10 @@ API server and never touches your current kube context. When running
     listeners of the same protocol matches the union of their hostnames.
     Hostnames are never mixed across protocols, so an HTTPS-only hostname
     is not served over plaintext HTTP.
-- A rule whose backends have no ready endpoints returns `503`.
+- Requests apportioned by weight to an invalid `backendRef` get `500`, per
+  Gateway API; invalid means not found, not permitted, an unsupported kind,
+  or an unresolved `ExternalBackend`.
+- A rule whose valid backends have no ready endpoints returns `503`.
 - The `MetricsAPI` telemetry source uses the first sample of a scalar or
   instant-vector result, so write queries that aggregate to one series.
 - The simulator is a model. FCFS queues, independent replicas and the leak

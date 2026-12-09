@@ -307,6 +307,33 @@ func TestReconcileListenerHostnamesStayPerProtocol(t *testing.T) {
 	}
 }
 
+// Item 14: invalid/ungranted backendRefs keep their weight slot (500 share);
+// a valid Service without ready endpoints does not (503).
+func TestReconcileInvalidBackendRefsKeepWeight(t *testing.T) {
+	mixed := httpRoute("app", "mixed", "mixed.example.internal", t0,
+		ruleSpec{backend: svcRef("", "local", 80)})
+	mixed.Spec.Rules[0].BackendRefs = append(mixed.Spec.Rules[0].BackendRefs, gatewayv1.HTTPBackendRef{
+		BackendRef: gatewayv1.BackendRef{BackendObjectReference: svcRef("backend", "api", 80), Weight: ptrTo(int32(3))},
+	})
+	h := newHarness(t, gatewayClass(), gateway(), mixed,
+		httpRoute("app", "dead", "dead.example.internal", t0, ruleSpec{backend: svcRef("", "missing", 80)}),
+		httpRoute("app", "empty", "empty.example.internal", t0, ruleSpec{backend: svcRef("", "idle", 80)}),
+		service("app", "local"), endpointSlice("app", "local", "10.1.0.1"),
+		service("backend", "api"), endpointSlice("backend", "api", "10.2.0.1"),
+		service("app", "idle"))
+	h.reconcile()
+	requireCond(t, "mixed", h.routeConds("app", "mixed"), condResolvedRefs, metav1.ConditionFalse, reasonRefNotPermitted)
+	if f := h.rule("app/mixed/0").InvalidFraction; f != 0.75 {
+		t.Fatalf("mixed InvalidFraction=%v, want 0.75 (ungranted weight 3 of 4)", f)
+	}
+	if f := h.rule("app/dead/0").InvalidFraction; f != 1 {
+		t.Fatalf("dead InvalidFraction=%v, want 1", f)
+	}
+	if r := h.rule("app/empty/0"); r.InvalidFraction != 0 || r.Picker.Len() != 0 {
+		t.Fatalf("empty Service: InvalidFraction=%v endpoints=%d, want 0 and 0 (503)", r.InvalidFraction, r.Picker.Len())
+	}
+}
+
 type recordingReader struct {
 	client.Reader
 	listOpts [][]client.ListOption

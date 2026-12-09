@@ -205,6 +205,13 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 		}
 	}()
 
+	// Gateway API: requests apportioned to an invalid backendRef get a 500;
+	// a valid backend without ready endpoints gets a 503 below.
+	if f := rule.InvalidFraction; f > 0 && (f >= 1 || mrand.Float64() < f) {
+		outcome = observability.ReqErr
+		http.Error(w, "invalid backend reference", http.StatusInternalServerError)
+		return
+	}
 	if rule.Picker.Len() == 0 {
 		outcome = observability.ReqUnavailable
 		http.Error(w, "no healthy endpoints", http.StatusServiceUnavailable)

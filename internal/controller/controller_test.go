@@ -510,12 +510,12 @@ func TestReconcileMissingSecretFailsClosed(t *testing.T) {
 		t.Fatalf("auth header not resolved from Secret")
 	}
 
-	// Never-resolvable backend: ResolvedRefs=False, route has no backends (503).
+	// Never-resolvable backend: ResolvedRefs=False, every request gets a 500.
 	h.get(&eb, "ai", "inference2")
 	requireCond(t, "inference2", eb.Status.Conditions, condResolvedRefs, metav1.ConditionFalse, reasonInvalidSecretRef)
 	requireCond(t, "ext2 route", h.routeConds("ai", "ext2"), condResolvedRefs, metav1.ConditionFalse, reasonBackendNotFound)
-	if n := h.rule("ai/ext2/0").Picker.Len(); n != 0 {
-		t.Fatalf("unresolved ExternalBackend compiled with %d endpoints", n)
+	if r := h.rule("ai/ext2/0"); r.Picker.Len() != 0 || r.InvalidFraction != 1 {
+		t.Fatalf("unresolved ExternalBackend compiled with %d endpoints, invalid fraction %v", r.Picker.Len(), r.InvalidFraction)
 	}
 
 	// Delete the Secret: the backend reports ResolvedRefs=False but keeps

@@ -99,7 +99,12 @@ type RouteRule struct {
 	ResponseHeaders *HeaderModifier
 	URLRewrite      *URLRewrite
 	Backends        []BackendRef
-	Policy          *PolicyConfig // nil: plain single-attempt proxying
+	// InvalidBackendWeight is the summed weight of backendRefs that could
+	// not be resolved (not found, not permitted, unsupported kind). Gateway
+	// API requires the share of traffic they would have received to get a
+	// 500.
+	InvalidBackendWeight int32
+	Policy               *PolicyConfig // nil: plain single-attempt proxying
 
 	// Order breaks precedence ties (lower wins); typically route creation
 	// order. Compile falls back to the IR slice order.

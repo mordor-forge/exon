@@ -1147,18 +1147,20 @@ func (tr *translation) routeRules(rt *gatewayv1.HTTPRoute, hostSets []protoHosts
 		}
 		var targets []router.TargetRef
 		for _, b := range r.BackendRefs {
+			w := int32(1)
+			if b.Weight != nil {
+				w = *b.Weight
+			}
 			id, target, iss := tr.resolveBackend(rt.Namespace, b.BackendObjectReference)
 			if iss != nil {
 				if issue == nil {
 					issue = iss
 				}
+				// Keep the slot's weight: its share of traffic gets a 500.
+				rr.InvalidBackendWeight += max(w, 0)
 				continue
 			}
 			targets = append(targets, target)
-			w := int32(1)
-			if b.Weight != nil {
-				w = *b.Weight
-			}
 			rr.Backends = append(rr.Backends, router.BackendRef{BackendID: id, Weight: w})
 		}
 		if pi := router.SelectPolicy(owners, rt.Namespace, rt.Name, section, targets); pi >= 0 {

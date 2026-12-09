@@ -26,6 +26,26 @@ type CompiledRule struct {
 	Policy          *PolicyConfig
 	Governor        *bprg.GovernorHandle // nil when Policy is nil
 	Picker          *Picker
+	// InvalidFraction is the share of requests that must be answered with
+	// 500 because their weighted backendRef slot is invalid (1 when every
+	// backendRef is invalid).
+	InvalidFraction float64
+}
+
+// invalidFraction is InvalidBackendWeight / (InvalidBackendWeight + the
+// weight of the valid backendRefs).
+func invalidFraction(rr *RouteRule) float64 {
+	if rr.InvalidBackendWeight <= 0 {
+		return 0
+	}
+	valid := 0.0
+	for _, b := range rr.Backends {
+		if b.Weight > 0 {
+			valid += float64(b.Weight)
+		}
+	}
+	inv := float64(rr.InvalidBackendWeight)
+	return inv / (inv + valid)
 }
 
 type wildcardBucket struct {
@@ -139,6 +159,7 @@ func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, er
 				Key: rr.Key, Namespace: rr.Namespace, Route: rr.Route, Rule: rr.Rule,
 				RequestHeaders: rr.RequestHeaders, ResponseHeaders: rr.ResponseHeaders,
 				URLRewrite: rr.URLRewrite, Picker: newPicker(rr.Backends, ir.Backends),
+				InvalidFraction: invalidFraction(rr),
 			}
 			if rr.URLRewrite != nil && rr.URLRewrite.ReplaceFullPath != nil && rr.URLRewrite.ReplacePrefixMatch != nil {
 				return nil, fmt.Errorf("router: rule %q sets both replaceFullPath and replacePrefixMatch", rr.Key)
