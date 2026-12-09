@@ -101,3 +101,13 @@ func isDialError(err error) bool {
 	}
 	return strings.Contains(err.Error(), "connection refused")
 }
+
+// isConnRefused reports whether err is a refused TCP connection (the
+// upstream host is up but nothing listens: a stopped on-demand backend).
+// Timeouts and DNS failures are not.
+func isConnRefused(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	return !isTimeout(err) && strings.Contains(err.Error(), "connection refused")
+}

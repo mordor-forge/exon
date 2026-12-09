@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/mordor-forge/exon/internal/aiguard"
+	"github.com/mordor-forge/exon/internal/auth"
 	"github.com/mordor-forge/exon/internal/observability"
 	"github.com/mordor-forge/exon/internal/router"
 	"github.com/mordor-forge/exon/internal/telemetry"
@@ -133,9 +134,17 @@ type requestState struct {
 	tracing     bool
 	truncated   bool         // upstream body broke after the response was committed
 	dialTimeout bool         // the last transport error was a dial timeout
+	connRefused bool         // the last transport error was ECONNREFUSED
 	tenant      string       // canonical tenant resolved by AuthPolicy ("default" without one)
 	metricTnt   string       // bounded tenant metric label
 	bodyWatch   *watchedBody // streamed body on guarded rules (nil otherwise)
+
+	clientCtx context.Context              // the downstream connection's context (never the token deadline)
+	expiry    time.Time                    // access-token expiry bound to r's context (zero: none)
+	identity  *auth.Identity               // verified caller (nil without an AuthPolicy)
+	authDec   gateDecision                 // pending exon_auth_decisions_total sample
+	guardDec  gateDecision                 // pending exon_aiguard_decisions_total sample
+	outcome   observability.RequestOutcome // set by gate helpers that write the response
 }
 
 type attemptResult uint8
@@ -146,7 +155,9 @@ const (
 	resClientGone
 	resTransportErr
 	resUpstreamErr
-	resConfigErr // the backend's transport cannot be built: permanent, never retried
+	resConfigErr    // the backend's transport cannot be built: permanent, never retried
+	resBodyTooLarge // the streamed request body crossed the AIGuardPolicy cap
+	resExpired      // the access token expired before the response was committed
 )
 
 var bufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
@@ -163,6 +174,16 @@ func (h *Handler) ForProtocol(p router.Protocol) http.Handler {
 func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Protocol) {
 	clk := h.clock()
 	start := clk.Now()
+	// Refuse dot-segments, empty segments and encoded separators before any
+	// matching: otherwise /a/../b could match rule a (and its policies)
+	// while the upstream resolves it to b.
+	if !normalizedPath(r) {
+		if h.Metrics != nil {
+			h.Metrics.Unmatched()
+		}
+		badPath(w)
+		return
+	}
 	rt := h.Table.Load()
 	// RFC 9728 metadata is served by exon itself, unauthenticated, before
 	// route matching: it is never forwarded upstream.
@@ -174,14 +195,18 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 		return
 	}
 	rule, matched := rt.MatchPath(r, proto)
-	if rule == nil {
+	// A well-known metadata path that names no protected resource is
+	// answered here on protected rules: it is never challenged or sent
+	// upstream with the caller's credentials.
+	if rule == nil || (rule.Auth != nil && inWellKnownMetadata(r.URL.Path)) {
 		if h.Metrics != nil {
 			h.Metrics.Unmatched()
 		}
 		http.Error(w, "no matching route", http.StatusNotFound)
 		return
 	}
-	st := &requestState{r: r, rule: rule, matched: matched, pol: rule.Policy, tel: telemetry.NoopTelemetry{}}
+	st := &requestState{r: r, rule: rule, matched: matched, pol: rule.Policy, tel: telemetry.NoopTelemetry{},
+		clientCtx: r.Context()}
 	if h.Metrics != nil {
 		st.rm = h.Metrics.Route(rule.Namespace, rule.Route, rule.Rule)
 	}
@@ -198,11 +223,16 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 	defer func() {
 		if st.truncated {
 			// Headers said success but the body was cut short.
-			outcome = observability.ReqErr
-			if r.Context().Err() != nil {
+			switch {
+			case st.clientCtx.Err() != nil:
 				outcome = observability.ReqAbort
+			case h.tokenExpired(st, st.r):
+				outcome = observability.ReqDenied
+			default:
+				outcome = observability.ReqErr
 			}
 		}
+		st.recordGateDecisions()
 		if st.rm != nil {
 			st.rm.Request(outcome, st.idempotent, clk.Now().Sub(start).Seconds())
 		}
@@ -224,7 +254,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 	if rule.Auth != nil || rule.Guard != nil {
 		gr, release, ok := h.admit(w, st, r)
 		if !ok {
-			outcome = observability.ReqDenied
+			outcome = st.outcome
 			return
 		}
 		defer release()
@@ -240,6 +270,11 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 		return
 	}
 	if rule.Picker.Len() == 0 {
+		// A scaled-to-zero on-demand backend has no endpoints at all.
+		if h.coldBackend(w, st) {
+			outcome = st.outcome
+			return
+		}
 		outcome = observability.ReqUnavailable
 		http.Error(w, "no healthy endpoints", http.StatusServiceUnavailable)
 		return
@@ -268,14 +303,17 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 			limit := pol.Idempotency.MaxRetryBodyBytes
 			buf, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 			if err != nil {
-				outcome = observability.ReqAbort
-				if r.Context().Err() == nil {
+				switch {
+				case st.clientCtx.Err() != nil:
+					outcome = observability.ReqAbort
+				case h.tokenExpired(st, r):
+					h.writeExpired(w, st)
+					outcome = st.outcome
+				case aiguard.BodyTooLarge(err):
+					h.guardBodyTooLarge(w, st)
+					outcome = st.outcome
+				default:
 					outcome = observability.ReqErr
-					if aiguard.BodyTooLarge(err) {
-						outcome = observability.ReqDenied
-						h.guardBodyTooLarge(w, st)
-						return
-					}
 					http.Error(w, "error reading request body", http.StatusBadRequest)
 				}
 				return
@@ -313,6 +351,10 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 		// request on its behalf.
 		if r.Context().Err() != nil {
 			outcome = observability.ReqAbort
+			if h.tokenExpired(st, r) {
+				h.writeExpired(w, st)
+				outcome = st.outcome
+			}
 			return
 		}
 		ep := rule.Picker.Pick(mrand.Float64(), &ex)
@@ -336,7 +378,22 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 		case resClientGone:
 			outcome = observability.ReqAbort
 			return
+		case resExpired:
+			h.writeExpired(w, st)
+			outcome = st.outcome
+			return
+		case resBodyTooLarge:
+			h.guardBodyTooLarge(w, st)
+			outcome = st.outcome
+			return
 		case resTransportErr:
+			// An on-demand backend that refuses connections is stopped or
+			// starting: answer 503 + Retry-After at once instead of
+			// failing over across a pool that is cold as a whole.
+			if st.connRefused && h.coldBackend(w, st) {
+				outcome = st.outcome
+				return
+			}
 			transportFailures++
 			if st.dialTimeout {
 				dialTimeouts++
@@ -349,10 +406,6 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 				ex.Add(ep.Index)
 				continue
 			}
-			if h.coldBackend(w, st) {
-				outcome = observability.ReqUnavailable
-				return
-			}
 			outcome = observability.ReqErr
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 			return
@@ -361,11 +414,6 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 			http.Error(w, "upstream misconfigured", http.StatusBadGateway)
 			return
 		default:
-			if st.bodyWatch != nil && aiguard.BodyTooLarge(st.bodyWatch.Err()) {
-				outcome = observability.ReqDenied
-				h.guardBodyTooLarge(w, st)
-				return
-			}
 			outcome = observability.ReqErr
 			http.Error(w, "upstream error", http.StatusBadGateway)
 			return
@@ -470,6 +518,14 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 	resp, err := rt.RoundTrip(out)
 	if err != nil {
 		switch {
+		case st.bodyTooLarge():
+			// The client's body crossed the cap: not an upstream sample.
+			record(bprg.OutcomeErr, observability.AttemptAbort, false)
+			return resBodyTooLarge, observability.ReqDenied
+		case h.tokenExpired(st, r):
+			// Neither a service-time sample nor a governor abort.
+			record(bprg.OutcomeAbort, observability.AttemptAbort, false)
+			return resExpired, observability.ReqDenied
 		case r.Context().Err() != nil:
 			record(bprg.OutcomeAbort, observability.AttemptAbort, true)
 			return resClientGone, observability.ReqAbort
@@ -482,6 +538,7 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 			// Not a service-time sample: keep ECONNREFUSED spikes out of the KM bins.
 			record(bprg.OutcomeErr, observability.AttemptTransportErr, false)
 			st.dialTimeout = isTimeout(err)
+			st.connRefused = isConnRefused(err)
 			return resTransportErr, observability.ReqErr
 		default:
 			record(bprg.OutcomeErr, observability.AttemptErr, true)
@@ -499,6 +556,9 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 		if err != nil {
 			_ = resp.Body.Close()
 			switch {
+			case h.tokenExpired(st, r):
+				record(bprg.OutcomeAbort, observability.AttemptAbort, false)
+				return resExpired, observability.ReqDenied
 			case r.Context().Err() != nil:
 				record(bprg.OutcomeAbort, observability.AttemptAbort, true)
 				return resClientGone, observability.ReqAbort
@@ -607,6 +667,11 @@ func (h *Handler) outboundRequest(ctx context.Context, st *requestState, ep *rou
 	if out.Header.Get("X-Forwarded-Host") == "" {
 		out.Header.Set("X-Forwarded-Host", r.Host)
 	}
+	// Verified identity goes in after hop-by-hop removal, so a client's
+	// "Connection: X-Exon-Subject" cannot strip it.
+	if st.identity != nil {
+		st.rule.Auth.InjectIdentity(out.Header, st.identity)
+	}
 	applyHeaderModifier(out.Header, st.rule.RequestHeaders)
 	for _, ah := range ep.Pool.AuthHeaders {
 		out.Header.Set(ah.Name, ah.Value)
@@ -690,6 +755,7 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 	}
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
+	defer setWriteDeadline(rc, st.expiry)()
 	flush := shouldFlush(resp)
 	if flush && len(prefix) == 0 {
 		// Send headers now: an SSE/streaming client should see the
@@ -697,6 +763,9 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 		_ = rc.Flush()
 	}
 	if len(prefix) > 0 {
+		if h.streamEnded(st, ep) {
+			return
+		}
 		if _, err := w.Write(prefix); err != nil {
 			return
 		}
@@ -710,6 +779,9 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			if h.streamEnded(st, ep) {
+				return
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return
 			}
@@ -727,7 +799,7 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 			// truncated SSE or chunked body for a complete one. Abort the
 			// downstream stream instead (httputil.ReverseProxy contract).
 			st.truncated = true
-			if st.r.Context().Err() != nil {
+			if st.clientCtx.Err() != nil {
 				return // client already gone
 			}
 			h.logger().Debug("upstream body truncated after commit; resetting downstream stream",
@@ -740,4 +812,20 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 			dst.Add(http.TrailerPrefix+k, v)
 		}
 	}
+}
+
+// streamEnded stops a committed response whose request context ended. A
+// departed client needs nothing more; an expired token resets the stream
+// (never a clean EOF), so the client cannot mistake the cut for the end.
+func (h *Handler) streamEnded(st *requestState, ep *router.PickedEndpoint) bool {
+	if st.r.Context().Err() == nil {
+		return false
+	}
+	st.truncated = true
+	if st.clientCtx.Err() != nil {
+		return true
+	}
+	h.logger().Debug("access token expired mid-stream; resetting downstream stream",
+		"route", st.rule.Key, "endpoint", ep.Hash)
+	panic(http.ErrAbortHandler)
 }
