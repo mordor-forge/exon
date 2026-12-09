@@ -8,7 +8,9 @@
 # optional VMServiceScrape / ServiceMonitor manifests.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: exon-system
+# No `namespace:` transformer here: kustomize does not know GatewayClass is
+# cluster-scoped and would stamp a namespace onto it. Every namespaced
+# manifest declares `namespace: exon-system` itself.
 resources:
   - namespace.yaml
   - ../crd/bases
