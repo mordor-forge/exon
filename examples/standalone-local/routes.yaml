@@ -1,0 +1,54 @@
+# exon standalone example: two local replicas behind one governed route.
+# Run two dummy upstreams (see README.md), then:
+#   go run ./cmd/exon standalone --config examples/standalone-local/routes.yaml
+listen:
+  http: ":8080"
+  metrics: ":9090"
+  health: ":8081"
+
+routes:
+  - name: api
+    namespace: local
+    hostnames: ["*"]
+    rules:
+      - name: reads
+        matches:
+          - path: { type: PathPrefix, value: /api }
+            method: GET
+        policy: governed
+        backends:
+          - name: replicas
+      - name: writes
+        matches:
+          - path: { type: PathPrefix, value: /api }
+        # Non-idempotent writes run exactly once; the policy still applies its
+        # idempotency gate, so POSTs without Idempotency-Key are never retried.
+        policy: governed
+        backends:
+          - name: replicas
+
+backends:
+  - name: replicas
+    endpoints:
+      - url: http://127.0.0.1:9101
+      - url: http://127.0.0.1:9102
+    transport:
+      maxIdleConnsPerHost: 64
+      dialTimeout: 2s
+
+policies:
+  - name: governed
+    spec:
+      debugHeaders: true
+      idempotency:
+        idempotencyKeyHeader: Idempotency-Key
+        maxRetryBodyBytes: 262144
+      streaming:
+        mode: TTFB
+      cancellation:
+        defaultLeakPrior: 0.15
+        excludePreviousEndpoint: true
+      governor:
+        rhoCrit: 0.80
+        maxAttempts: 16
+        tMax: 30s

@@ -1,0 +1,625 @@
+// Package proxy is exon's L7 data plane: HTTP/1.1, HTTP/2 (TLS and h2c),
+// gRPC and SSE reverse proxying with BPRG-governed abort-and-restart.
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"io"
+	"log/slog"
+	"math"
+	mrand "math/rand/v2"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/mordor-forge/exon/internal/observability"
+	"github.com/mordor-forge/exon/internal/router"
+	"github.com/mordor-forge/exon/internal/telemetry"
+	"github.com/mordor-forge/exon/pkg/bprg"
+)
+
+// Handler is the reverse-proxy http.Handler.
+type Handler struct {
+	Table      *router.Table
+	Transports BackendTransportFactory
+	Metrics    *observability.Registry
+	Telemetry  *telemetry.Manager
+	Exporter   *observability.Exporter
+	Clock      Clock
+	Logger     *slog.Logger
+	Protocol   router.Protocol // listener protocol (ProtoHTTP or ProtoHTTPS)
+}
+
+// NewHandler returns a handler with sensible defaults for nil fields.
+func NewHandler(table *router.Table, transports BackendTransportFactory, metrics *observability.Registry) *Handler {
+	return &Handler{Table: table, Transports: transports, Metrics: metrics}
+}
+
+func (h *Handler) clock() Clock {
+	if h.Clock == nil {
+		return RealClock{}
+	}
+	return h.Clock
+}
+
+func (h *Handler) logger() *slog.Logger {
+	if h.Logger == nil {
+		return slog.Default()
+	}
+	return h.Logger
+}
+
+func (h *Handler) proto() router.Protocol {
+	if h.Protocol == 0 {
+		return router.ProtoHTTP
+	}
+	return h.Protocol
+}
+
+// hopHeaders are stripped in both directions (RFC 9110 §7.6.1).
+var hopHeaders = []string{
+	"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+	"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+}
+
+func removeHopHeaders(hd http.Header) {
+	for _, f := range hd.Values("Connection") {
+		for _, name := range strings.Split(f, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				hd.Del(name)
+			}
+		}
+	}
+	for _, k := range hopHeaders {
+		hd.Del(k)
+	}
+}
+
+func applyHeaderModifier(hd http.Header, m *router.HeaderModifier) {
+	if m == nil {
+		return
+	}
+	for _, v := range m.Set {
+		hd.Set(v.Name, v.Value)
+	}
+	for _, v := range m.Add {
+		hd.Add(v.Name, v.Value)
+	}
+	for _, n := range m.Remove {
+		hd.Del(n)
+	}
+}
+
+// isEligible applies the fail-closed idempotency gate.
+func isEligible(r *http.Request, p *router.PolicyConfig) bool {
+	if slices.Contains(p.Idempotency.SafeMethods, r.Method) || slices.Contains(p.Idempotency.AllowNonStandard, r.Method) {
+		return true
+	}
+	return p.Idempotency.IdempotencyKeyHeader != "" && r.Header.Get(p.Idempotency.IdempotencyKeyHeader) != ""
+}
+
+// requestState carries per-request data through attempts.
+type requestState struct {
+	r          *http.Request
+	rule       *router.CompiledRule
+	matched    router.PathMatch
+	pol        *router.PolicyConfig
+	rm         *observability.RouteMetrics
+	tel        telemetry.TelemetryProvider
+	observe    bool // feed attempt outcomes to the governor
+	idempotent bool
+	body       []byte    // replayable body (nil when none)
+	stream     io.Reader // single-use body (nil when none or replayable)
+	hasBody    bool
+	tOn        float64 // pending rebind overhead for the next observation
+	hasTOn     bool
+	attempts   int
+	lastEP     *router.PickedEndpoint
+	traceID    [16]byte
+	parentSpan [8]byte
+	reqSpan    [8]byte
+	tracing    bool
+}
+
+type attemptResult uint8
+
+const (
+	resDone attemptResult = iota
+	resTimerAbort
+	resClientGone
+	resTransportErr
+	resUpstreamErr
+)
+
+var bufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
+
+// ServeHTTP implements http.Handler using h.Protocol for listener matching.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.serve(w, r, h.proto()) }
+
+// ForProtocol returns an http.Handler that serves through h as if the
+// request arrived on a listener of the given protocol.
+func (h *Handler) ForProtocol(p router.Protocol) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.serve(w, r, p) })
+}
+
+func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Protocol) {
+	clk := h.clock()
+	start := clk.Now()
+	rt := h.Table.Load()
+	rule, matched := rt.MatchPath(r, proto)
+	if rule == nil {
+		if h.Metrics != nil {
+			h.Metrics.Unmatched()
+		}
+		http.Error(w, "no matching route", http.StatusNotFound)
+		return
+	}
+	st := &requestState{r: r, rule: rule, matched: matched, pol: rule.Policy, tel: telemetry.NoopTelemetry{}}
+	if h.Metrics != nil {
+		st.rm = h.Metrics.Route(rule.Namespace, rule.Route, rule.Rule)
+	}
+	if h.Exporter.Enabled() {
+		st.tracing = true
+		if tid, parent, ok := observability.ParseTraceparent(r.Header.Get("Traceparent")); ok {
+			st.traceID, st.parentSpan = tid, parent
+		} else {
+			_, _ = rand.Read(st.traceID[:])
+		}
+		_, _ = rand.Read(st.reqSpan[:])
+	}
+	outcome := observability.ReqErr
+	defer func() {
+		if st.rm != nil {
+			st.rm.Request(outcome, st.idempotent, clk.Now().Sub(start).Seconds())
+		}
+		if st.tracing {
+			h.Exporter.RecordSpan(observability.SpanRecord{
+				TraceID: st.traceID, SpanID: st.reqSpan, ParentSpanID: st.parentSpan,
+				Name: "exon " + rule.Key, Kind: observability.SpanKindServer, Start: start, End: clk.Now(),
+				Attrs: []observability.Label{{Name: "exon.route", Value: rule.Key},
+					{Name: "exon.attempts", Value: strconv.Itoa(st.attempts)},
+					{Name: "exon.outcome", Value: [...]string{"ok", "err", "abort", "unavailable"}[outcome]}},
+				Error: outcome != observability.ReqOk,
+			})
+		}
+	}()
+
+	if rule.Picker.Len() == 0 {
+		outcome = observability.ReqUnavailable
+		http.Error(w, "no healthy endpoints", http.StatusServiceUnavailable)
+		return
+	}
+
+	pol := st.pol
+	eligible := false
+	if pol != nil && rule.Governor != nil {
+		st.idempotent = isEligible(r, pol)
+		eligible = pol.Enabled && st.idempotent
+		// Disabled policies observe idempotent traffic passively.
+		st.observe = st.idempotent
+		if h.Telemetry != nil && pol.Telemetry.Mode == router.TelemetryMetricsAPI {
+			st.tel = h.Telemetry.Get(rule.Key)
+		}
+	}
+	st.hasBody = r.Body != nil && r.Body != http.NoBody
+	if st.hasBody {
+		switch {
+		case !eligible:
+			st.stream = r.Body
+		case r.ContentLength > pol.Idempotency.MaxRetryBodyBytes:
+			eligible, st.observe = false, false
+			st.stream = r.Body
+		default:
+			limit := pol.Idempotency.MaxRetryBodyBytes
+			buf, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+			if err != nil {
+				outcome = observability.ReqAbort
+				if r.Context().Err() == nil {
+					outcome = observability.ReqErr
+					http.Error(w, "error reading request body", http.StatusBadRequest)
+				}
+				return
+			}
+			if int64(len(buf)) > limit {
+				// Too large to replay: stitch and run exactly once, unreset.
+				eligible, st.observe = false, false
+				st.stream = io.MultiReader(bytes.NewReader(buf), r.Body)
+			} else {
+				st.body = buf
+			}
+		}
+	}
+
+	maxAttempts := 1
+	if eligible {
+		maxAttempts = max(1, pol.Governor.MaxAttempts)
+	}
+	retryTransport := pol == nil || pol.Classifier.RetryTransportErrors
+	// A dial failure is safe to retry only if the body can be replayed.
+	canReplay := !st.hasBody || st.body != nil
+	transportBudget := min(16, max(rule.Picker.Len(), maxAttempts))
+	transportFailures := 0
+	excludePrev := pol == nil || pol.ExcludePreviousEndpoint
+
+	var ex router.Exclusion
+	var abortAt time.Time
+	attemptIdx := 0
+	for {
+		ep := rule.Picker.Pick(mrand.Float64(), &ex)
+		var timeout time.Duration
+		bounded := false
+		if eligible && attemptIdx+1 < maxAttempts {
+			timeout, bounded = rule.Governor.SampleTimeout(attemptIdx)
+		}
+		res, out := h.attempt(w, st, ep, attemptIdx, bounded, timeout, abortAt)
+		switch res {
+		case resDone:
+			outcome = out
+			return
+		case resTimerAbort:
+			abortAt = clk.Now()
+			if excludePrev {
+				ex.Add(ep.Index)
+			}
+			attemptIdx++
+			continue
+		case resClientGone:
+			outcome = observability.ReqAbort
+			return
+		case resTransportErr:
+			if retryTransport && canReplay && transportFailures+1 < transportBudget {
+				transportFailures++
+				ex.Add(ep.Index)
+				continue
+			}
+			outcome = observability.ReqErr
+			http.Error(w, "upstream unavailable", http.StatusBadGateway)
+			return
+		default:
+			outcome = observability.ReqErr
+			http.Error(w, "upstream error", http.StatusBadGateway)
+			return
+		}
+	}
+}
+
+func (h *Handler) recordObs(st *requestState, oc bprg.Outcome, elapsed float64) {
+	if !st.observe {
+		return
+	}
+	obs := bprg.Observation{Outcome: oc, DurationSecs: elapsed}
+	if st.hasTOn {
+		obs.HasTOn, obs.TOnSecs = true, st.tOn
+		st.hasTOn = false
+	}
+	if rho, ok := st.tel.Utilization(); ok {
+		obs.HasRho0, obs.Rho0, obs.RhoIsEffective = true, rho, st.pol.Telemetry.RhoIsEffective
+	}
+	_ = st.rule.Governor.Observe(obs)
+}
+
+func (h *Handler) countAttempt(st *requestState, o observability.AttemptOutcome) {
+	if st.rm != nil {
+		st.rm.Attempt(o)
+	}
+}
+
+const (
+	stPending int32 = iota
+	stCommitted
+	stAborted
+)
+
+// attempt runs one upstream attempt. When it returns resDone the response
+// has been written (or the client went away mid-stream).
+func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.PickedEndpoint, attemptIdx int,
+	bounded bool, timeout time.Duration, abortAt time.Time) (attemptResult, observability.RequestOutcome) {
+	clk := h.clock()
+	r := st.r
+	st.attempts++
+	st.lastEP = ep
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	var state atomic.Int32
+	if bounded {
+		timer := time.AfterFunc(timeout, func() {
+			if state.CompareAndSwap(stPending, stAborted) {
+				cancel()
+			}
+		})
+		defer timer.Stop()
+	}
+	if !abortAt.IsZero() {
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) {
+				st.tOn, st.hasTOn = clk.Now().Sub(abortAt).Seconds(), true
+			},
+		})
+	}
+	rt, err := h.Transports.Transport(ep.Pool)
+	if err != nil {
+		h.countAttempt(st, observability.AttemptTransportErr)
+		return resTransportErr, observability.ReqErr
+	}
+	out := h.outboundRequest(ctx, st, ep)
+	var spanID [8]byte
+	if st.tracing {
+		_, _ = rand.Read(spanID[:])
+	}
+	start := clk.Now()
+	recorded := false
+	var attemptOutcome = observability.AttemptAbort
+	// Survivorship-bias guard: any exit without an explicit record (client
+	// disconnect, panic) is recorded as an abort with the true elapsed time.
+	defer func() {
+		if !recorded {
+			h.recordObs(st, bprg.OutcomeAbort, clk.Now().Sub(start).Seconds())
+			h.countAttempt(st, observability.AttemptAbort)
+		}
+		if st.tracing {
+			h.Exporter.RecordSpan(observability.SpanRecord{
+				TraceID: st.traceID, SpanID: spanID, ParentSpanID: st.reqSpan,
+				Name: "exon attempt", Kind: observability.SpanKindClient, Start: start, End: clk.Now(),
+				Attrs: []observability.Label{{Name: "exon.attempt", Value: strconv.Itoa(attemptIdx)},
+					{Name: "exon.endpoint_hash", Value: ep.Hash}},
+				Error: attemptOutcome != observability.AttemptOk,
+			})
+		}
+	}()
+	record := func(oc bprg.Outcome, ao observability.AttemptOutcome, observe bool) {
+		recorded = true
+		attemptOutcome = ao
+		if observe {
+			h.recordObs(st, oc, clk.Now().Sub(start).Seconds())
+		}
+		h.countAttempt(st, ao)
+	}
+
+	resp, err := rt.RoundTrip(out)
+	if err != nil {
+		switch {
+		case r.Context().Err() != nil:
+			record(bprg.OutcomeAbort, observability.AttemptAbort, true)
+			return resClientGone, observability.ReqAbort
+		case state.Load() == stAborted:
+			record(bprg.OutcomeAbort, observability.AttemptAbort, true)
+			h.logger().Debug("attempt aborted by governor timer", "route", st.rule.Key,
+				"attempt", attemptIdx, "endpoint", ep.Hash, "timeout", timeout)
+			return resTimerAbort, observability.ReqErr
+		case isDialError(err):
+			// Not a service-time sample: keep ECONNREFUSED spikes out of the KM bins.
+			record(bprg.OutcomeErr, observability.AttemptTransportErr, false)
+			return resTransportErr, observability.ReqErr
+		default:
+			record(bprg.OutcomeErr, observability.AttemptErr, true)
+			h.logger().Debug("upstream round trip failed", "route", st.rule.Key, "endpoint", ep.Hash, "error", errClass(err))
+			return resUpstreamErr, observability.ReqErr
+		}
+	}
+
+	buffered := st.pol != nil && st.pol.StreamingMode == router.StreamingBuffered && st.observe
+	var prefix []byte
+	overflow := false
+	if buffered {
+		limit := st.pol.MaxResponseBufferBytes
+		prefix, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		if err != nil {
+			_ = resp.Body.Close()
+			switch {
+			case r.Context().Err() != nil:
+				record(bprg.OutcomeAbort, observability.AttemptAbort, true)
+				return resClientGone, observability.ReqAbort
+			case state.Load() == stAborted:
+				record(bprg.OutcomeAbort, observability.AttemptAbort, true)
+				return resTimerAbort, observability.ReqErr
+			default:
+				record(bprg.OutcomeErr, observability.AttemptErr, true)
+				return resUpstreamErr, observability.ReqErr
+			}
+		}
+		overflow = int64(len(prefix)) > limit
+	}
+	// Commit point: disarm the timer. If it already fired, this attempt is
+	// an abort even though headers (or the body) arrived.
+	if bounded && !state.CompareAndSwap(stPending, stCommitted) {
+		_ = resp.Body.Close()
+		record(bprg.OutcomeAbort, observability.AttemptAbort, true)
+		return resTimerAbort, observability.ReqErr
+	}
+	oc := bprg.OutcomeOk
+	if st.pol != nil {
+		oc = classifyHeaders(resp, &st.pol.Classifier)
+		if buffered && !overflow && oc == bprg.OutcomeOk && st.pol.Classifier.JSONRPCErrorAsErr && isJSONRPCError(prefix) {
+			oc = bprg.OutcomeErr
+		}
+	}
+	ao := observability.AttemptOk
+	reqOut := observability.ReqOk
+	if oc == bprg.OutcomeErr {
+		ao, reqOut = observability.AttemptErr, observability.ReqErr
+	}
+	record(oc, ao, true)
+	h.writeResponse(w, st, ep, resp, prefix)
+	return resDone, reqOut
+}
+
+// errClass returns a coarse, secret-free error description for logs.
+func errClass(err error) string {
+	var ne net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.As(err, &ne) && ne.Timeout():
+		return "timeout"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "eof"
+	}
+	return "transport"
+}
+
+func clientIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return remoteAddr
+	}
+	return host
+}
+
+func (h *Handler) outboundRequest(ctx context.Context, st *requestState, ep *router.PickedEndpoint) *http.Request {
+	r := st.r
+	out := r.Clone(ctx)
+	out.RequestURI = ""
+	out.URL.Scheme = ep.Scheme
+	out.URL.Host = ep.Host
+	out.Host = r.Host
+	if rw := st.rule.URLRewrite; rw != nil {
+		if rw.Hostname != "" {
+			out.Host = rw.Hostname
+		}
+		switch {
+		case rw.ReplaceFullPath != nil:
+			out.URL.Path, out.URL.RawPath = *rw.ReplaceFullPath, ""
+		case rw.ReplacePrefixMatch != nil && st.matched.Type == router.PathPrefix:
+			out.URL.Path, out.URL.RawPath = rewritePrefix(r.URL.Path, st.matched.Value, *rw.ReplacePrefixMatch), ""
+		}
+	}
+	keepTE := strings.EqualFold(strings.TrimSpace(r.Header.Get("Te")), "trailers")
+	removeHopHeaders(out.Header)
+	if keepTE {
+		out.Header.Set("Te", "trailers")
+	}
+	if ip := clientIP(r.RemoteAddr); ip != "" {
+		if prior := r.Header.Values("X-Forwarded-For"); len(prior) > 0 {
+			out.Header.Set("X-Forwarded-For", strings.Join(prior, ", ")+", "+ip)
+		} else {
+			out.Header.Set("X-Forwarded-For", ip)
+		}
+	}
+	proto := "http"
+	if r.TLS != nil {
+		proto = "https"
+	}
+	if out.Header.Get("X-Forwarded-Proto") == "" {
+		out.Header.Set("X-Forwarded-Proto", proto)
+	}
+	if out.Header.Get("X-Forwarded-Host") == "" {
+		out.Header.Set("X-Forwarded-Host", r.Host)
+	}
+	applyHeaderModifier(out.Header, st.rule.RequestHeaders)
+	for _, ah := range ep.Pool.AuthHeaders {
+		out.Header.Set(ah.Name, ah.Value)
+	}
+	switch {
+	case st.body != nil:
+		b := st.body
+		out.Body = io.NopCloser(bytes.NewReader(b))
+		out.ContentLength = int64(len(b))
+		out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
+	case st.stream != nil:
+		out.Body = io.NopCloser(st.stream)
+		out.GetBody = nil
+		if _, ok := st.stream.(*bytes.Reader); !ok && r.ContentLength >= 0 {
+			out.ContentLength = r.ContentLength
+		}
+	default:
+		out.Body = http.NoBody
+		out.ContentLength = 0
+		out.GetBody = nil
+	}
+	return out
+}
+
+func rewritePrefix(path, prefix, repl string) string {
+	rest := strings.TrimPrefix(path, prefix)
+	if prefix == "/" {
+		rest = strings.TrimPrefix(path, "/")
+		rest = "/" + rest
+	}
+	if repl == "" || repl == "/" {
+		if rest == "" {
+			return "/"
+		}
+		if !strings.HasPrefix(rest, "/") {
+			rest = "/" + rest
+		}
+		return rest
+	}
+	out := strings.TrimSuffix(repl, "/") + rest
+	if out == "" {
+		return "/"
+	}
+	return out
+}
+
+func shouldFlush(resp *http.Response) bool {
+	ct := resp.Header.Get("Content-Type")
+	return strings.HasPrefix(ct, "text/event-stream") || strings.HasPrefix(ct, "application/grpc") ||
+		resp.ContentLength < 0
+}
+
+func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *router.PickedEndpoint,
+	resp *http.Response, prefix []byte) {
+	defer func() { _ = resp.Body.Close() }()
+	dst := w.Header()
+	for k, vs := range resp.Header {
+		dst[k] = append(dst[k][:0:0], vs...)
+	}
+	removeHopHeaders(dst)
+	applyHeaderModifier(dst, st.rule.ResponseHeaders)
+	if st.pol != nil && st.pol.DebugHeaders && st.rule.Governor != nil {
+		dst.Set("X-Exon-Mode", st.rule.Governor.Mode().String())
+		dst.Set("X-Exon-Attempts", strconv.Itoa(st.attempts))
+		tau := st.rule.Governor.ActiveTauSecs()
+		if math.IsInf(tau, 0) {
+			dst.Set("X-Exon-Active-Tau-Ms", "inf")
+		} else {
+			dst.Set("X-Exon-Active-Tau-Ms", strconv.FormatFloat(tau*1000, 'f', 3, 64))
+		}
+		dst.Set("X-Exon-Endpoint-Hash", ep.Hash)
+	}
+	w.WriteHeader(resp.StatusCode)
+	rc := http.NewResponseController(w)
+	flush := shouldFlush(resp)
+	if len(prefix) > 0 {
+		if _, err := w.Write(prefix); err != nil {
+			return
+		}
+		if flush {
+			_ = rc.Flush()
+		}
+	}
+	bp := bufPool.Get().(*[]byte)
+	defer bufPool.Put(bp)
+	buf := *bp
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			if flush {
+				_ = rc.Flush()
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	for k, vs := range resp.Trailer {
+		for _, v := range vs {
+			dst.Add(http.TrailerPrefix+k, v)
+		}
+	}
+}

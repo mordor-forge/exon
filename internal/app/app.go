@@ -1,0 +1,177 @@
+// Package app wires the data plane, admin endpoints and exporters shared by
+// `exon serve` and `exon standalone`.
+package app
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/mordor-forge/exon/internal/observability"
+	"github.com/mordor-forge/exon/internal/proxy"
+	"github.com/mordor-forge/exon/internal/router"
+	"github.com/mordor-forge/exon/internal/telemetry"
+	"github.com/mordor-forge/exon/pkg/bprg"
+)
+
+// Options configures a Runtime.
+type Options struct {
+	HTTPAddr        string
+	HTTPSAddr       string
+	MetricsAddr     string
+	HealthAddr      string
+	OTLPEndpoint    string
+	ShutdownTimeout time.Duration
+	MaxRoutes       int // governor registry cardinality bound (0 = unbounded)
+	Logger          *slog.Logger
+}
+
+// OTLPEndpointFromEnv returns flagValue or OTEL_EXPORTER_OTLP_ENDPOINT.
+func OTLPEndpointFromEnv(flagValue string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+}
+
+// Runtime is a fully wired exon data plane.
+type Runtime struct {
+	Opts       Options
+	Registry   *bprg.PartitionedRegistry
+	Table      *router.Table
+	Metrics    *observability.Registry
+	Telemetry  *telemetry.Manager
+	Exporter   *observability.Exporter
+	Transports *proxy.HTTPTransportFactory
+	Handler    *proxy.Handler
+	Server     *proxy.Server
+	Logger     *slog.Logger
+
+	ready atomic.Bool
+	// ExtraReadyCheck, when set, must also pass for /readyz.
+	ExtraReadyCheck func() error
+}
+
+// New builds a Runtime. ctx bounds background telemetry pollers.
+func New(ctx context.Context, opts Options) *Runtime {
+	log := opts.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	reg := bprg.NewPartitionedRegistry(opts.MaxRoutes)
+	table := router.NewTable(reg)
+	metrics := observability.NewRegistry()
+	metrics.SetGovernorSource(proxy.GovernorSource(table))
+	transports := proxy.NewHTTPTransportFactory()
+	h := proxy.NewHandler(table, transports, metrics)
+	h.Logger = log
+	h.Telemetry = telemetry.NewManager(ctx)
+	h.Exporter = observability.NewExporter(observability.OTLPConfig{Endpoint: OTLPEndpointFromEnv(opts.OTLPEndpoint)}, metrics)
+	return &Runtime{
+		Opts: opts, Registry: reg, Table: table, Metrics: metrics, Telemetry: h.Telemetry,
+		Exporter: h.Exporter, Transports: transports, Handler: h, Logger: log,
+		Server: proxy.NewServer(proxy.ServerConfig{HTTPAddr: opts.HTTPAddr, HTTPSAddr: opts.HTTPSAddr,
+			ShutdownTimeout: opts.ShutdownTimeout}, h),
+	}
+}
+
+// Apply compiles and swaps in a new snapshot, syncing telemetry pollers and
+// counting the reload. On error the last-known-good router stays live.
+func (rt *Runtime) Apply(ir *router.SnapshotIR) (*router.CompiledRouter, error) {
+	c, err := rt.Table.Apply(ir)
+	rt.Metrics.RouterReload(err == nil)
+	if err == nil {
+		rt.Telemetry.Sync(proxy.TelemetryConfigs(c))
+	}
+	return c, err
+}
+
+// SetReady flips /readyz.
+func (rt *Runtime) SetReady(v bool) { rt.ready.Store(v) }
+
+// AdminHandlers returns the metrics and health handlers.
+func (rt *Runtime) AdminHandlers() (metrics, health http.Handler) {
+	mm := http.NewServeMux()
+	mm.Handle("/metrics", rt.Metrics.Handler())
+	hm := http.NewServeMux()
+	hm.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	hm.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !rt.ready.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		if rt.ExtraReadyCheck != nil {
+			if err := rt.ExtraReadyCheck(); err != nil {
+				http.Error(w, "not ready", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		_, _ = w.Write([]byte("ok"))
+	})
+	return mm, hm
+}
+
+func serveAdmin(ctx context.Context, addr string, h http.Handler, errs chan<- error) *http.Server {
+	if addr == "" {
+		return nil
+	}
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		errs <- err
+		return nil
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs <- err
+		}
+	}()
+	return srv
+}
+
+// Run serves the data plane, admin endpoints and the optional exporter
+// until ctx is cancelled, then drains gracefully.
+func (rt *Runtime) Run(ctx context.Context) error {
+	errs := make(chan error, 4)
+	mh, hh := rt.AdminHandlers()
+	admins := []*http.Server{serveAdmin(ctx, rt.Opts.MetricsAddr, mh, errs), serveAdmin(ctx, rt.Opts.HealthAddr, hh, errs)}
+	var wg sync.WaitGroup
+	expCtx, cancelExp := context.WithCancel(context.Background())
+	if rt.Exporter.Enabled() {
+		wg.Add(1)
+		go func() { defer wg.Done(); rt.Exporter.Run(expCtx) }()
+		rt.Logger.Info("OTLP/HTTP export enabled")
+	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	go func() {
+		select {
+		case err := <-errs:
+			rt.Logger.Error("admin listener failed", "error", err)
+			cancelRun()
+		case <-runCtx.Done():
+		}
+	}()
+	rt.Logger.Info("exon data plane starting", "http", rt.Opts.HTTPAddr, "https", rt.Opts.HTTPSAddr,
+		"metrics", rt.Opts.MetricsAddr, "health", rt.Opts.HealthAddr)
+	err := rt.Server.Run(runCtx)
+	rt.SetReady(false)
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, a := range admins {
+		if a != nil {
+			_ = a.Shutdown(sctx)
+		}
+	}
+	cancelExp()
+	wg.Wait()
+	rt.Telemetry.Close()
+	rt.Transports.CloseIdle()
+	return err
+}

@@ -123,3 +123,10 @@ func (h *GovernorHandle) SampleTimeout(attemptIdx int) (time.Duration, bool) {
 	}
 	return time.Duration(v * float64(time.Second)), true
 }
+
+// BinMasses returns decayed (ok, err, abort) bin masses (diagnostics only).
+func (h *GovernorHandle) BinMasses() (ok, err, abort []float64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.gov.BinMasses()
+}
