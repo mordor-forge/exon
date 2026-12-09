@@ -309,6 +309,7 @@ func (tr *translation) gateways(classes map[string]bool) {
 	sort.Slice(gws, func(a, b int) bool { return olderThan(&gws[a].ObjectMeta, &gws[b].ObjectMeta) })
 	tr.ourGateways = gws
 	certHosts := map[string]bool{}
+	liveCerts := map[string]bool{}
 	for _, gw := range gws {
 		key := nn(gw.Namespace, gw.Name)
 		var states []*listenerState
@@ -336,17 +337,15 @@ func (tr *translation) gateways(classes map[string]bool) {
 				}
 			case gatewayv1.HTTPSProtocolType:
 				ls.proto = router.ProtoHTTPS
-				ok, programmed, msg := tr.listenerCert(gw, l, certHosts)
+				liveCerts[lkgCertKey(gw, l)] = true
+				ok, programmed, reason, msg := tr.listenerCert(gw, l, certHosts)
 				ok = ok && kindsOK
 				programmed = programmed && kindsOK
 				if !kindsOK {
 					msg = "allowedRoutes.kinds must include HTTPRoute"
+					reason = reasonInvalidRouteKinds
 				}
 				ls.valid = programmed
-				reason := reasonResolvedRefs
-				if !ok {
-					reason = pick(kindsOK, reasonInvalidCertRef, reasonInvalidRouteKinds)
-				}
 				ls.conds = []metav1.Condition{
 					newCond(condAccepted, true, reasonAccepted, "", gen),
 					newCond(condResolvedRefs, ok, reason, msg, gen),
@@ -362,6 +361,17 @@ func (tr *translation) gateways(classes map[string]bool) {
 		}
 		tr.listeners[key] = states
 	}
+	// Forget certificates of deleted Gateways/listeners so a recreated
+	// listener can never resurrect a stale key pair.
+	for k := range tr.t.lkgCerts {
+		if !liveCerts[k] {
+			delete(tr.t.lkgCerts, k)
+		}
+	}
+}
+
+func lkgCertKey(gw *gatewayv1.Gateway, l *gatewayv1.Listener) string {
+	return gw.Namespace + "/" + gw.Name + "/" + string(l.Name)
 }
 
 func pick(ok bool, yes, no string) string {
@@ -372,48 +382,58 @@ func pick(ok bool, yes, no string) string {
 }
 
 // listenerCert resolves an HTTPS listener's certificate. It returns whether
-// all refs resolved, whether the listener is programmed (possibly with a
-// last-known-good certificate) and a diagnostic message.
-func (tr *translation) listenerCert(gw *gatewayv1.Gateway, l *gatewayv1.Listener, seen map[string]bool) (ok, programmed bool, msg string) {
+// all refs resolved, whether the listener is programmed, the ResolvedRefs
+// reason and a diagnostic message.
+//
+// Configuration and authorization failures (no certificateRefs, a non-Secret
+// ref, a cross-namespace ref without a ReferenceGrant) fail closed and drop
+// the listener's last-known-good certificate: a revoked grant must stop the
+// key from being served. Only transient Secret problems (missing, unreadable,
+// malformed) keep serving the last-known-good certificate.
+func (tr *translation) listenerCert(gw *gatewayv1.Gateway, l *gatewayv1.Listener, seen map[string]bool) (ok, programmed bool, reason, msg string) {
 	host := ""
 	if l.Hostname != nil {
 		host = strings.ToLower(string(*l.Hostname))
 	}
-	lkgKey := gw.Namespace + "/" + gw.Name + "/" + string(l.Name)
-	fail := func(m string) (bool, bool, string) {
+	lkgKey := lkgCertKey(gw, l)
+	deny := func(reason, m string) (bool, bool, string, string) {
+		delete(tr.t.lkgCerts, lkgKey)
+		return false, false, reason, m
+	}
+	transient := func(m string) (bool, bool, string, string) {
 		if c, has := tr.t.lkgCerts[lkgKey]; has {
 			if !seen[host] {
 				seen[host] = true
 				tr.res.IR.TLSCerts = append(tr.res.IR.TLSCerts, c)
 			}
-			return false, true, m + " (serving last-known-good certificate)"
+			return false, true, reasonInvalidCertRef, m + " (serving last-known-good certificate)"
 		}
-		return false, false, m
+		return false, false, reasonInvalidCertRef, m
 	}
 	if l.TLS == nil || len(l.TLS.CertificateRefs) == 0 {
-		return fail("HTTPS listener requires tls.certificateRefs")
+		return deny(reasonInvalidCertRef, "HTTPS listener requires tls.certificateRefs")
 	}
 	if l.TLS.Mode != nil && *l.TLS.Mode != gatewayv1.TLSModeTerminate {
-		return false, false, "only tls.mode Terminate is supported"
+		return deny(reasonInvalidCertRef, "only tls.mode Terminate is supported")
 	}
 	ref := l.TLS.CertificateRefs[0]
 	if (ref.Group != nil && *ref.Group != "") || (ref.Kind != nil && *ref.Kind != "Secret") {
-		return fail("certificateRefs must reference core Secrets")
+		return deny(reasonInvalidCertRef, "certificateRefs must reference core Secrets")
 	}
 	ns := gw.Namespace
 	if ref.Namespace != nil && *ref.Namespace != "" {
 		ns = string(*ref.Namespace)
 	}
 	if !tr.granted(router.GatewayGroup, "Gateway", gw.Namespace, "", "Secret", ns, string(ref.Name)) {
-		return fail(fmt.Sprintf("reference to secret %s/%s not permitted by any ReferenceGrant", ns, ref.Name))
+		return deny(reasonRefNotPermitted, fmt.Sprintf("reference to secret %s/%s not permitted by any ReferenceGrant", ns, ref.Name))
 	}
 	s, err := tr.secret(ns, string(ref.Name))
 	if err != nil {
-		return fail(err.Error())
+		return transient(err.Error())
 	}
 	certPEM, keyPEM := s.Data[corev1.TLSCertKey], s.Data[corev1.TLSPrivateKeyKey]
 	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
-		return fail(fmt.Sprintf("secret %s/%s does not hold a valid TLS key pair", ns, ref.Name))
+		return transient(fmt.Sprintf("secret %s/%s does not hold a valid TLS key pair", ns, ref.Name))
 	}
 	c := router.TLSCert{Hostname: host, CertPEM: certPEM, KeyPEM: keyPEM}
 	tr.t.lkgCerts[lkgKey] = c
@@ -421,7 +441,7 @@ func (tr *translation) listenerCert(gw *gatewayv1.Gateway, l *gatewayv1.Listener
 		seen[host] = true
 		tr.res.IR.TLSCerts = append(tr.res.IR.TLSCerts, c)
 	}
-	return true, true, ""
+	return true, true, reasonResolvedRefs, ""
 }
 
 func (tr *translation) nsSelector(gw *gatewayv1.Gateway, l *gatewayv1.Listener) func(string) bool {

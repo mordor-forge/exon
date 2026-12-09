@@ -1,0 +1,177 @@
+package controller
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
+
+	"github.com/mordor-forge/exon/internal/router"
+)
+
+// selfSigned returns a PEM certificate and key for host.
+func selfSigned(t *testing.T, host string) (certPEM, keyPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: host}, DNSNames: []string{host},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kder, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder})
+}
+
+func tlsSecret(t *testing.T, ns, name, host string) *corev1.Secret {
+	c, k := selfSigned(t, host)
+	return &corev1.Secret{ObjectMeta: meta0(ns, name, t0), Type: corev1.SecretTypeTLS,
+		Data: map[string][]byte{corev1.TLSCertKey: c, corev1.TLSPrivateKeyKey: k}}
+}
+
+// httpsGateway has an HTTP listener for plain.example.internal and an HTTPS
+// listener for secure.example.internal whose certificate lives in certNS.
+func httpsGateway(certNS string) *gatewayv1.Gateway {
+	gw := gateway()
+	all := gatewayv1.NamespacesFromAll
+	ref := gatewayv1.SecretObjectReference{Name: "edge-cert"}
+	if certNS != "" {
+		ref.Namespace = ptrTo(gatewayv1.Namespace(certNS))
+	}
+	gw.Spec.Listeners = []gatewayv1.Listener{
+		{
+			Name: "http", Port: 8080, Protocol: gatewayv1.HTTPProtocolType,
+			Hostname:      ptrTo(gatewayv1.Hostname("plain.example.internal")),
+			AllowedRoutes: &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &all}},
+		},
+		{
+			Name: "https", Port: 8443, Protocol: gatewayv1.HTTPSProtocolType,
+			Hostname:      ptrTo(gatewayv1.Hostname("secure.example.internal")),
+			TLS:           &gatewayv1.ListenerTLSConfig{CertificateRefs: []gatewayv1.SecretObjectReference{ref}},
+			AllowedRoutes: &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &all}},
+		},
+	}
+	return gw
+}
+
+func listenerConds(h *harness, name string) []metav1.Condition {
+	h.t.Helper()
+	var gw gatewayv1.Gateway
+	h.get(&gw, "infra", "edge")
+	for _, l := range gw.Status.Listeners {
+		if string(l.Name) == name {
+			return l.Conditions
+		}
+	}
+	h.t.Fatalf("listener %s has no status: %+v", name, gw.Status.Listeners)
+	return nil
+}
+
+func servedCertHosts(h *harness) []string {
+	var hosts []string
+	for _, c := range h.rec.LastResult().IR.TLSCerts {
+		hosts = append(hosts, c.Hostname)
+	}
+	return hosts
+}
+
+// Item 4: revoking the ReferenceGrant for a cross-namespace certificate must
+// stop the key from being served (no last-known-good fallback) and report
+// ResolvedRefs=False/RefNotPermitted.
+func TestReconcileCertReferenceGrantRevocationFailsClosed(t *testing.T) {
+	grant := &gatewayv1beta1.ReferenceGrant{
+		ObjectMeta: meta0("certs", "allow-infra", t0),
+		Spec: gatewayv1beta1.ReferenceGrantSpec{
+			From: []gatewayv1beta1.ReferenceGrantFrom{{Group: router.GatewayGroup, Kind: "Gateway", Namespace: "infra"}},
+			To:   []gatewayv1beta1.ReferenceGrantTo{{Group: "", Kind: "Secret"}},
+		},
+	}
+	h := newHarness(t, gatewayClass(), httpsGateway("certs"), tlsSecret(t, "certs", "edge-cert", "secure.example.internal"))
+	h.reconcile()
+	requireCond(t, "https listener (no grant)", listenerConds(h, "https"), condResolvedRefs, metav1.ConditionFalse, string(gatewayv1.ListenerReasonRefNotPermitted))
+	if hosts := servedCertHosts(h); len(hosts) != 0 {
+		t.Fatalf("ungranted certificate served: %v", hosts)
+	}
+
+	if err := h.c.Create(h.ctx, grant); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	requireCond(t, "https listener (granted)", listenerConds(h, "https"), condResolvedRefs, metav1.ConditionTrue, reasonResolvedRefs)
+	requireCond(t, "https listener (granted)", listenerConds(h, "https"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+	if hosts := servedCertHosts(h); !equalStrings(hosts, []string{"secure.example.internal"}) {
+		t.Fatalf("granted certificate not served: %v", hosts)
+	}
+
+	if err := h.c.Delete(h.ctx, grant); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	requireCond(t, "https listener (revoked)", listenerConds(h, "https"), condResolvedRefs, metav1.ConditionFalse, string(gatewayv1.ListenerReasonRefNotPermitted))
+	requireCond(t, "https listener (revoked)", listenerConds(h, "https"), condProgrammed, metav1.ConditionFalse, reasonInvalid)
+	if hosts := servedCertHosts(h); len(hosts) != 0 {
+		t.Fatalf("revoked certificate still served from last-known-good: %v", hosts)
+	}
+	if len(h.rec.Translator.lkgCerts) != 0 {
+		t.Fatalf("revoked certificate kept in LKG cache: %v", len(h.rec.Translator.lkgCerts))
+	}
+
+	// Re-granting does not resurrect anything stale; the Secret is re-read.
+	grant.ResourceVersion = ""
+	if err := h.c.Create(h.ctx, grant); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	requireCond(t, "https listener (re-granted)", listenerConds(h, "https"), condResolvedRefs, metav1.ConditionTrue, reasonResolvedRefs)
+}
+
+// Item 4 (contrast): a transient Secret disappearance in the same namespace
+// keeps the last-known-good certificate; deleting the Gateway prunes it.
+func TestReconcileCertLKGTransientAndPrune(t *testing.T) {
+	sec := tlsSecret(t, "infra", "edge-cert", "secure.example.internal")
+	gw := httpsGateway("")
+	h := newHarness(t, gatewayClass(), gw, sec)
+	h.reconcile()
+	if hosts := servedCertHosts(h); !equalStrings(hosts, []string{"secure.example.internal"}) {
+		t.Fatalf("certificate not served: %v", hosts)
+	}
+	if err := h.c.Delete(h.ctx, sec); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	requireCond(t, "https listener (secret gone)", listenerConds(h, "https"), condResolvedRefs, metav1.ConditionFalse, reasonInvalidCertRef)
+	requireCond(t, "https listener (secret gone)", listenerConds(h, "https"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+	if hosts := servedCertHosts(h); !equalStrings(hosts, []string{"secure.example.internal"}) {
+		t.Fatalf("LKG certificate dropped on transient Secret loss: %v", hosts)
+	}
+	var live gatewayv1.Gateway
+	h.get(&live, "infra", "edge")
+	if err := h.c.Delete(h.ctx, &live); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if len(h.rec.Translator.lkgCerts) != 0 {
+		t.Fatal("LKG certificate not pruned after Gateway deletion")
+	}
+}
