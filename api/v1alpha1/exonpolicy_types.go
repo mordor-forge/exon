@@ -6,6 +6,9 @@ import (
 
 // PolicyTargetReference identifies the object an ExonPolicy attaches to
 // (Gateway API direct policy attachment, same namespace as the policy).
+//
+// +kubebuilder:validation:XValidation:rule="(self.kind == 'HTTPRoute' && has(self.group) && self.group == 'gateway.networking.k8s.io') || (self.kind == 'Service' && (!has(self.group) || size(self.group) == 0)) || (self.kind == 'ExternalBackend' && has(self.group) && self.group == 'exon.mordor-forge.io')",message="group must match kind: HTTPRoute=gateway.networking.k8s.io, Service=\"\", ExternalBackend=exon.mordor-forge.io"
+// +kubebuilder:validation:XValidation:rule="!has(self.sectionName) || self.kind == 'HTTPRoute'",message="sectionName is only valid for HTTPRoute targets"
 type PolicyTargetReference struct {
 	// Group of the target: gateway.networking.k8s.io (HTTPRoute), "" (Service)
 	// or exon.mordor-forge.io (ExternalBackend).
@@ -20,6 +23,7 @@ type PolicyTargetReference struct {
 	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
 	// SectionName optionally selects a named HTTPRoute rule.
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	SectionName *string `json:"sectionName,omitempty"`
@@ -40,6 +44,7 @@ type IdempotencySpec struct {
 	AllowNonStandardIdempotentMethods []string `json:"allowNonStandardIdempotentMethods,omitempty"`
 	// MaxRetryBodyBytes caps the buffered replay body; larger bodies run once.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1073741824
 	// +kubebuilder:default=262144
 	// +optional
 	MaxRetryBodyBytes *int64 `json:"maxRetryBodyBytes,omitempty"`
@@ -64,11 +69,16 @@ type StreamingSpec struct {
 	// +optional
 	Mode string `json:"mode,omitempty"`
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1073741824
 	// +optional
 	MaxResponseBufferBytes *int64 `json:"maxResponseBufferBytes,omitempty"`
 }
 
 // SecretKeySelector references a key of a Secret in the same namespace.
+// Which fields are required depends on where it is used (see the CEL rules
+// on AuthHeader, ExternalBackendTLS and TelemetrySpec): an empty selector
+// is a valid "no auth" value for TelemetrySpec.authSecretRef, and
+// caSecretRef.key defaults to "ca.crt".
 type SecretKeySelector struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
@@ -79,6 +89,9 @@ type SecretKeySelector struct {
 }
 
 // TelemetrySpec configures inbound utilization telemetry.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'MetricsAPI' || (has(self.queryURL) && size(self.queryURL) > 0 && has(self.query) && size(self.query) > 0)",message="MetricsAPI mode requires queryURL and query"
+// +kubebuilder:validation:XValidation:rule="!has(self.authSecretRef) || ((has(self.authSecretRef.name) && size(self.authSecretRef.name) > 0) == (has(self.authSecretRef.key) && size(self.authSecretRef.key) > 0))",message="authSecretRef requires both name and key (or neither, meaning no auth)"
 type TelemetrySpec struct {
 	// +kubebuilder:validation:Enum=SelfEstimated;MetricsAPI
 	// +kubebuilder:default=SelfEstimated
@@ -86,9 +99,12 @@ type TelemetrySpec struct {
 	Mode string `json:"mode,omitempty"`
 	// QueryURL is the /api/v1/query base URL (VictoriaMetrics, Prometheus,
 	// Mimir, Thanos, Cortex).
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^(https?://\S+)?$`
 	// +optional
 	QueryURL string `json:"queryURL,omitempty"`
 	// Query must return a scalar in [0, 1].
+	// +kubebuilder:validation:MaxLength=4096
 	// +optional
 	Query string `json:"query,omitempty"`
 	// AuthSecretRef holds a full Authorization header value.
@@ -114,16 +130,30 @@ type CancellationSpec struct {
 	Telemetry *TelemetrySpec `json:"telemetry,omitempty"`
 }
 
-// GovernorSpec overrides BPRG-1.0 defaults.
+// GovernorSpec overrides BPRG-1.0 defaults. Ranges mirror SPEC.md §2.2;
+// cross-field rules use the BPRG defaults for unset fields.
+//
+// +kubebuilder:validation:XValidation:rule="(has(self.epsilonP) ? self.epsilonP : 0.08) + (has(self.epsilonFull) ? self.epsilonFull : 0.004) <= 1.0",message="epsilonP + epsilonFull must be <= 1"
+// +kubebuilder:validation:XValidation:rule="(has(self.jitterHigh) ? self.jitterHigh : 1.1) >= (has(self.jitterLow) ? self.jitterLow : 0.9)",message="jitterHigh must be >= jitterLow"
+// +kubebuilder:validation:XValidation:rule="duration(has(self.tMax) ? self.tMax : '30s') >= duration(has(self.tMin) ? self.tMin : '1ms')",message="tMax must be >= tMin"
+// +kubebuilder:validation:XValidation:rule="!has(self.tMin) || duration(self.tMin) > duration('0s')",message="tMin must be > 0"
 type GovernorSpec struct {
-	// RhoCrit is the critical utilization; validated by the governor.
+	// RhoCrit is the critical utilization, in (0.06, 0.95].
+	// +kubebuilder:validation:Minimum=0.06
+	// +kubebuilder:validation:ExclusiveMinimum=true
+	// +kubebuilder:validation:Maximum=0.95
 	// +optional
 	RhoCrit *float64 `json:"rhoCrit,omitempty"`
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
 	// +optional
 	MaxAttempts *int32 `json:"maxAttempts,omitempty"`
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$`
 	// +optional
 	TMin string `json:"tMin,omitempty"`
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$`
 	// +optional
 	TMax string `json:"tMax,omitempty"`
 	// +kubebuilder:validation:Minimum=1
@@ -132,28 +162,53 @@ type GovernorSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	UpdateEvery *int64 `json:"updateEvery,omitempty"`
+	// MuMin is in [0, 1).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1
+	// +kubebuilder:validation:ExclusiveMaximum=true
 	// +optional
 	MuMin *float64 `json:"muMin,omitempty"`
+	// +kubebuilder:validation:Minimum=0
 	// +optional
 	DeltaInv *float64 `json:"deltaInv,omitempty"`
+	// +kubebuilder:validation:Minimum=0
 	// +optional
 	DeltaSep *float64 `json:"deltaSep,omitempty"`
+	// +kubebuilder:validation:Minimum=0
 	// +optional
 	DeltaSub *float64 `json:"deltaSub,omitempty"`
+	// +kubebuilder:validation:Minimum=1
 	// +optional
 	GammaSuper *float64 `json:"gammaSuper,omitempty"`
+	// +kubebuilder:validation:Minimum=1
 	// +optional
 	GammaKeep *float64 `json:"gammaKeep,omitempty"`
+	// PFinMin is in (0, 1].
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:ExclusiveMinimum=true
+	// +kubebuilder:validation:Maximum=1
 	// +optional
 	PFinMin *float64 `json:"pFinMin,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1
 	// +optional
 	EpsilonP *float64 `json:"epsilonP,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1
 	// +optional
 	EpsilonFull *float64 `json:"epsilonFull,omitempty"`
+	// JitterLow is in (0, 1].
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:ExclusiveMinimum=true
+	// +kubebuilder:validation:Maximum=1
 	// +optional
 	JitterLow *float64 `json:"jitterLow,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:ExclusiveMinimum=true
 	// +optional
 	JitterHigh *float64 `json:"jitterHigh,omitempty"`
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$`
 	// +optional
 	DefaultTOn string `json:"defaultTOn,omitempty"`
 }

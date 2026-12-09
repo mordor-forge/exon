@@ -18,6 +18,8 @@ type ExternalEndpoint struct {
 }
 
 // ExternalBackendTLS configures upstream TLS verification.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.caSecretRef) || (has(self.caSecretRef.name) && size(self.caSecretRef.name) > 0)",message="caSecretRef.name is required (key defaults to ca.crt)"
 type ExternalBackendTLS struct {
 	// +optional
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
@@ -31,6 +33,8 @@ type ExternalBackendTLS struct {
 
 // AuthHeader injects a Secret-backed header on upstream requests. Values
 // are never logged or reflected in status.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.secretKeyRef.name) && size(self.secretKeyRef.name) > 0 && has(self.secretKeyRef.key) && size(self.secretKeyRef.key) > 0",message="secretKeyRef requires name and key"
 type AuthHeader struct {
 	// +kubebuilder:validation:MinLength=1
 	Header string `json:"header"`

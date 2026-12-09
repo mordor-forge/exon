@@ -209,6 +209,17 @@ With `debugHeaders: true`, responses carry `X-Exon-Mode`, `X-Exon-Attempts`,
 | `cancellation.telemetry` | `mode: SelfEstimated` or `MetricsAPI`. MetricsAPI takes `queryURL`, `query`, `authSecretRef`, `rhoIsEffective` and `pollInterval`, and works with any Prometheus-compatible `/api/v1/query` endpoint. |
 | `governor` | `rhoCrit`, `maxAttempts`, `tMin`, `tMax`, `nWarmup`, `updateEvery`, `muMin`, `deltaInv`, `deltaSep`, `deltaSub`, `gammaSuper`, `gammaKeep`, `pFinMin`, `epsilonP`, `epsilonFull`, `jitterLow`, `jitterHigh`, `defaultTOn` |
 
+The API server rejects out-of-range values at admission (OpenAPI bounds plus
+CEL rules), using the SPEC §2.2 ranges: `rhoCrit` in (0.06, 0.95], `muMin` in
+[0, 1), `pFinMin` and `jitterLow` in (0, 1], `epsilonP + epsilonFull <= 1`,
+`jitterHigh >= jitterLow`, `gammaSuper` and `gammaKeep >= 1`, deltas `>= 0`,
+`0 < tMin <= tMax` (Go durations such as `500us` or `1m30s`), and byte caps up
+to 1 GiB. Unset fields count as their defaults in cross-field rules. Each
+`targetRefs[]` group must match its kind (`gateway.networking.k8s.io` for
+`HTTPRoute`, empty for `Service`, `exon.mordor-forge.io` for
+`ExternalBackend`), and `sectionName` is only valid on `HTTPRoute`.
+`MetricsAPI` telemetry needs `queryURL` (http or https) and `query`.
+
 Precedence: `HTTPRoute` with `sectionName` > `HTTPRoute` > `Service` or
 `ExternalBackend`. When two policies target exactly the same object, the
 oldest wins (ties broken by name) and the other is `Conflicted`.
@@ -237,9 +248,10 @@ An out-of-cluster upstream usable as an HTTPRoute `backendRef`
 (`group: exon.mordor-forge.io`, `kind: ExternalBackend`).
 
 - `endpoints[]`: `url` (`http(s)://host[:port]`) and `weight`.
-- `tls`: `caSecretRef`, `serverName`, `insecureSkipVerify`.
-- `authHeaders[]`: header, prefix and `secretKeyRef`, injected upstream and
-  never logged.
+- `tls`: `caSecretRef` (`name` required, `key` defaults to `ca.crt`),
+  `serverName`, `insecureSkipVerify`.
+- `authHeaders[]`: header, prefix and `secretKeyRef` (`name` and `key` both
+  required), injected upstream and never logged.
 - `transport`: `enableH2C`, `maxIdleConnsPerHost`, `dialTimeout`.
 
 When a referenced Secret disappears, exon keeps serving the last-known-good

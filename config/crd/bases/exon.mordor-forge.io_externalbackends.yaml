@@ -81,6 +81,11 @@ spec:
                   - header
                   - secretKeyRef
                   type: object
+                  x-kubernetes-validations:
+                  - message: secretKeyRef requires name and key
+                    rule: has(self.secretKeyRef.name) && size(self.secretKeyRef.name)
+                      > 0 && has(self.secretKeyRef.key) && size(self.secretKeyRef.key)
+                      > 0
                 maxItems: 16
                 type: array
               endpoints:
@@ -125,6 +130,10 @@ spec:
                       name.
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: caSecretRef.name is required (key defaults to ca.crt)
+                  rule: '!has(self.caSecretRef) || (has(self.caSecretRef.name) &&
+                    size(self.caSecretRef.name) > 0)'
               transport:
                 description: ExternalBackendTransport tunes the upstream connection
                   pool.

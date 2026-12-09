@@ -109,15 +109,28 @@ spec:
                         type: string
                       query:
                         description: Query must return a scalar in [0, 1].
+                        maxLength: 4096
                         type: string
                       queryURL:
                         description: |-
                           QueryURL is the /api/v1/query base URL (VictoriaMetrics, Prometheus,
                           Mimir, Thanos, Cortex).
+                        maxLength: 2048
+                        pattern: ^(https?://\S+)?$
                         type: string
                       rhoIsEffective:
                         type: boolean
                     type: object
+                    x-kubernetes-validations:
+                    - message: MetricsAPI mode requires queryURL and query
+                      rule: '!has(self.mode) || self.mode != ''MetricsAPI'' || (has(self.queryURL)
+                        && size(self.queryURL) > 0 && has(self.query) && size(self.query)
+                        > 0)'
+                    - message: authSecretRef requires both name and key (or neither,
+                        meaning no auth)
+                      rule: '!has(self.authSecretRef) || ((has(self.authSecretRef.name)
+                        && size(self.authSecretRef.name) > 0) == (has(self.authSecretRef.key)
+                        && size(self.authSecretRef.key) > 0))'
                 type: object
               classifier:
                 description: ClassifierSpec maps upstream responses to governor outcomes.
@@ -145,53 +158,99 @@ spec:
                 description: Enabled=false observes passively without aborting.
                 type: boolean
               governor:
-                description: GovernorSpec overrides BPRG-1.0 defaults.
+                description: |-
+                  GovernorSpec overrides BPRG-1.0 defaults. Ranges mirror SPEC.md §2.2;
+                  cross-field rules use the BPRG defaults for unset fields.
                 properties:
                   defaultTOn:
+                    maxLength: 32
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
                     type: string
                   deltaInv:
+                    minimum: 0
                     type: number
                   deltaSep:
+                    minimum: 0
                     type: number
                   deltaSub:
+                    minimum: 0
                     type: number
                   epsilonFull:
+                    maximum: 1
+                    minimum: 0
                     type: number
                   epsilonP:
+                    maximum: 1
+                    minimum: 0
                     type: number
                   gammaKeep:
+                    minimum: 1
                     type: number
                   gammaSuper:
+                    minimum: 1
                     type: number
                   jitterHigh:
+                    exclusiveMinimum: true
+                    minimum: 0
                     type: number
                   jitterLow:
+                    description: JitterLow is in (0, 1].
+                    exclusiveMinimum: true
+                    maximum: 1
+                    minimum: 0
                     type: number
                   maxAttempts:
                     format: int32
+                    maximum: 64
                     minimum: 1
                     type: integer
                   muMin:
+                    description: MuMin is in [0, 1).
+                    exclusiveMaximum: true
+                    maximum: 1
+                    minimum: 0
                     type: number
                   nWarmup:
                     format: int64
                     minimum: 1
                     type: integer
                   pFinMin:
+                    description: PFinMin is in (0, 1].
+                    exclusiveMinimum: true
+                    maximum: 1
+                    minimum: 0
                     type: number
                   rhoCrit:
-                    description: RhoCrit is the critical utilization; validated by
-                      the governor.
+                    description: RhoCrit is the critical utilization, in (0.06, 0.95].
+                    exclusiveMinimum: true
+                    maximum: 0.95
+                    minimum: 0.06
                     type: number
                   tMax:
+                    maxLength: 32
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
                     type: string
                   tMin:
+                    maxLength: 32
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
                     type: string
                   updateEvery:
                     format: int64
                     minimum: 1
                     type: integer
                 type: object
+                x-kubernetes-validations:
+                - message: epsilonP + epsilonFull must be <= 1
+                  rule: '(has(self.epsilonP) ? self.epsilonP : 0.08) + (has(self.epsilonFull)
+                    ? self.epsilonFull : 0.004) <= 1.0'
+                - message: jitterHigh must be >= jitterLow
+                  rule: '(has(self.jitterHigh) ? self.jitterHigh : 1.1) >= (has(self.jitterLow)
+                    ? self.jitterLow : 0.9)'
+                - message: tMax must be >= tMin
+                  rule: 'duration(has(self.tMax) ? self.tMax : ''30s'') >= duration(has(self.tMin)
+                    ? self.tMin : ''1ms'')'
+                - message: tMin must be > 0
+                  rule: '!has(self.tMin) || duration(self.tMin) > duration(''0s'')'
               idempotency:
                 description: IdempotencySpec configures the fail-closed retry eligibility
                   gate.
@@ -212,6 +271,7 @@ spec:
                     description: MaxRetryBodyBytes caps the buffered replay body;
                       larger bodies run once.
                     format: int64
+                    maximum: 1073741824
                     minimum: 0
                     type: integer
                   safeMethods:
@@ -229,6 +289,7 @@ spec:
                 properties:
                   maxResponseBufferBytes:
                     format: int64
+                    maximum: 1073741824
                     minimum: 0
                     type: integer
                   mode:
@@ -267,11 +328,21 @@ spec:
                       description: SectionName optionally selects a named HTTPRoute
                         rule.
                       maxLength: 253
+                      minLength: 1
                       type: string
                   required:
                   - kind
                   - name
                   type: object
+                  x-kubernetes-validations:
+                  - message: 'group must match kind: HTTPRoute=gateway.networking.k8s.io,
+                      Service="", ExternalBackend=exon.mordor-forge.io'
+                    rule: (self.kind == 'HTTPRoute' && has(self.group) && self.group
+                      == 'gateway.networking.k8s.io') || (self.kind == 'Service' &&
+                      (!has(self.group) || size(self.group) == 0)) || (self.kind ==
+                      'ExternalBackend' && has(self.group) && self.group == 'exon.mordor-forge.io')
+                  - message: sectionName is only valid for HTTPRoute targets
+                    rule: '!has(self.sectionName) || self.kind == ''HTTPRoute'''
                 maxItems: 16
                 minItems: 1
                 type: array
