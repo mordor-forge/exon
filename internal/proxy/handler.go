@@ -606,7 +606,7 @@ func rewritePrefix(path, prefix, repl string) string {
 }
 
 func shouldFlush(resp *http.Response) bool {
-	ct := resp.Header.Get("Content-Type")
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
 	return strings.HasPrefix(ct, "text/event-stream") || strings.HasPrefix(ct, "application/grpc") ||
 		resp.ContentLength < 0
 }
@@ -634,6 +634,11 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
 	flush := shouldFlush(resp)
+	if flush && len(prefix) == 0 {
+		// Send headers now: an SSE/streaming client should see the
+		// response start before the first event, not when it arrives.
+		_ = rc.Flush()
+	}
 	if len(prefix) > 0 {
 		if _, err := w.Write(prefix); err != nil {
 			return
