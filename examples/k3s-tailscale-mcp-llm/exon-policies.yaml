@@ -1,0 +1,60 @@
+# LLM inference: govern time-to-first-token. Once tokens stream, exon never
+# aborts mid-stream. Prompt GPU cancellation frees KV-cache, so the leak
+# prior is low.
+apiVersion: exon.mordor-forge.io/v1alpha1
+kind: ExonPolicy
+metadata:
+  name: llm-inference-exon
+  namespace: ai-gateway
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: ai-gateway
+      sectionName: llm-chat
+  idempotency:
+    # Chat completions are stateless reads: opt POST into abort-and-restart.
+    allowNonStandardIdempotentMethods: ["POST"]
+    maxRetryBodyBytes: 262144
+  streaming:
+    mode: TTFB
+  cancellation:
+    defaultLeakPrior: 0.05
+    excludePreviousEndpoint: true
+    telemetry:
+      mode: SelfEstimated
+      # Cluster utilization from any Prometheus-compatible /api/v1/query
+      # endpoint (VictoriaMetrics, Prometheus, Mimir, Thanos):
+      # mode: MetricsAPI
+      # queryURL: http://vmsingle.monitoring.svc:8428
+      # query: avg(vllm:gpu_cache_usage_perc)
+      # pollInterval: 5s
+  governor:
+    rhoCrit: 0.80
+    tMax: 60s
+---
+# MCP tool reads: idempotent GETs (or requests carrying Idempotency-Key)
+# are restartable; JSON-RPC error envelopes count as errors.
+apiVersion: exon.mordor-forge.io/v1alpha1
+kind: ExonPolicy
+metadata:
+  name: mcp-tools-exon
+  namespace: ai-gateway
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: ai-gateway
+      sectionName: mcp-read
+  idempotency:
+    safeMethods: ["GET", "HEAD"]
+    idempotencyKeyHeader: Idempotency-Key
+  classifier:
+    jsonRPCErrorAsErr: true
+    errorStatusCodes: [429, 500, 502, 503, 504]
+  streaming:
+    mode: TTFB
+  cancellation:
+    defaultLeakPrior: 0.15
+    telemetry:
+      mode: SelfEstimated

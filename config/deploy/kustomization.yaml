@@ -1,0 +1,22 @@
+# Vendor-neutral exon install: CRDs, RBAC, GatewayClass, Deployment, Service.
+#
+# Prerequisite: Gateway API v1.7.0 standard CRDs, e.g.
+#   kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+#
+# No Prometheus/VictoriaMetrics operator CRDs are required; the pods carry
+# prometheus.io/* scrape annotations and examples/observability/ has
+# optional VMServiceScrape / ServiceMonitor manifests.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: exon-system
+resources:
+  - namespace.yaml
+  - ../crd/bases
+  - ../rbac
+  - gatewayclass.yaml
+  - deployment.yaml
+  - service.yaml
+  - pdb.yaml
+images:
+  - name: ghcr.io/mordor-forge/exon
+    newTag: dev

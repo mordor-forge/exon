@@ -1,0 +1,37 @@
+# Off-cluster upstreams. Every hostname below is a placeholder: replace it
+# with your own inference nodes / MCP servers.
+apiVersion: exon.mordor-forge.io/v1alpha1
+kind: ExternalBackend
+metadata:
+  name: llm-inference-pool
+  namespace: ai-gateway
+spec:
+  endpoints:
+    - url: http://gpu-node-1.example.internal:8000
+      weight: 1
+    - url: http://gpu-node-2.example.internal:8000
+      weight: 1
+  transport:
+    enableH2C: false
+    maxIdleConnsPerHost: 64
+    dialTimeout: 2s
+  # Optional upstream auth, resolved from a Secret in memory only and never
+  # logged. Create the Secret yourself (see secret.example.yaml), then
+  # uncomment:
+  # authHeaders:
+  #   - header: Authorization
+  #     prefix: "Bearer "
+  #     secretKeyRef:
+  #       name: llm-api-token
+  #       key: token
+---
+apiVersion: exon.mordor-forge.io/v1alpha1
+kind: ExternalBackend
+metadata:
+  name: mcp-upstream-search
+  namespace: ai-gateway
+spec:
+  endpoints:
+    - url: https://mcp-search.example.internal
+  tls:
+    insecureSkipVerify: false

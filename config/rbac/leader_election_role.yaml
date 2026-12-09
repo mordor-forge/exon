@@ -1,0 +1,35 @@
+# Leader election (`--leader-elect`): only the leader writes .status; every
+# replica builds the router and serves traffic.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: exon-leader-election
+  namespace: exon-system
+  labels:
+    app.kubernetes.io/name: exon
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: exon-leader-election
+  namespace: exon-system
+  labels:
+    app.kubernetes.io/name: exon
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: exon-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: exon
+    namespace: exon-system

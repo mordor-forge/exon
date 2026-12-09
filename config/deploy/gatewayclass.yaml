@@ -1,0 +1,7 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: exon
+spec:
+  controllerName: exon.mordor-forge.io/gateway-controller
+  description: exon L7 gateway with BPRG adaptive cancellation

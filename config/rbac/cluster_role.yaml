@@ -1,0 +1,51 @@
+# Least-privilege ClusterRole for `exon serve` (ARCHITECTURE.md §4.2):
+# read-only on networking objects, status writes only on Gateway API and
+# exon CRDs.
+#
+# Secrets: exon reads Secret *data* only via direct GETs of Secrets that are
+# explicitly referenced (TLS listeners, ExternalBackend auth/CA, ExonPolicy
+# MetricsAPI auth); the watch is metadata-only. To avoid any cluster-wide
+# Secret access when running with `--watch-namespace=<ns>`, delete the
+# `secrets` rule below and instead bind a namespaced Role in <ns>:
+#
+#   apiVersion: rbac.authorization.k8s.io/v1
+#   kind: Role
+#   metadata: {name: exon-secrets, namespace: <ns>}
+#   rules:
+#     - apiGroups: [""]
+#       resources: ["secrets"]
+#       verbs: ["get", "list", "watch"]
+#   ---
+#   apiVersion: rbac.authorization.k8s.io/v1
+#   kind: RoleBinding
+#   metadata: {name: exon-secrets, namespace: <ns>}
+#   roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: exon-secrets}
+#   subjects: [{kind: ServiceAccount, name: exon, namespace: exon-system}]
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: exon
+  labels:
+    app.kubernetes.io/name: exon
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses", "gateways", "httproutes", "referencegrants"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses/status", "gateways/status", "httproutes/status"]
+    verbs: ["update", "patch"]
+  - apiGroups: ["exon.mordor-forge.io"]
+    resources: ["exonpolicies", "externalbackends"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["exon.mordor-forge.io"]
+    resources: ["exonpolicies/status", "externalbackends/status"]
+    verbs: ["update", "patch"]
+  - apiGroups: [""]
+    resources: ["services", "namespaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]

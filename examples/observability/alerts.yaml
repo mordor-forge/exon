@@ -1,0 +1,61 @@
+# Vendor-neutral alert rules (PromQL, also valid MetricsQL). Load as a plain
+# rules file in Prometheus (`rule_files:`) or vmalert (`-rule=`), or wrap the
+# `groups:` block in a PrometheusRule / VMRule object for an operator.
+#
+# exon_governor_mode discriminants: 0 INIT, 1 SUPERCRIT, 2 SUBCRIT,
+# 3 BLOCKED_INVERSION, 4 BLOCKED_OVERLOAD, 5 DISABLED_SEPARATRIX.
+groups:
+  - name: exon.governor
+    rules:
+      - alert: ExonGovernorBlockedOverload
+        expr: exon_governor_mode == 4
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "exon governor blocked by load on {{ $labels.namespace }}/{{ $labels.route }}/{{ $labels.rule }}"
+          description: "Retries/resets are suppressed because predicted effective utilization would exceed rhoCrit. The upstream is saturated or cancellation is leaky."
+      - alert: ExonGovernorBlockedInversion
+        expr: exon_governor_mode == 3
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "exon governor detected fast-fail error inversion on {{ $labels.namespace }}/{{ $labels.route }}/{{ $labels.rule }}"
+          description: "Errors arrive faster than successes, so resetting would amplify errors. Investigate the upstream error source."
+      - alert: ExonPredictedUtilizationNearCritical
+        expr: exon_governor_pred_rho_eff > 0.75 and exon_governor_timer_active == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Predicted effective utilization {{ $value | humanize }} near rhoCrit on {{ $labels.namespace }}/{{ $labels.route }}"
+          description: "The P-Delta load guard is close to its 0.80 default bound; add upstream capacity or lower offered load."
+  - name: exon.gateway
+    rules:
+      - alert: ExonHighAbortRate
+        expr: |
+          sum by (namespace, route, rule) (rate(exon_gateway_attempts_total{attempt_outcome="abort"}[5m]))
+            / clamp_min(sum by (namespace, route, rule) (rate(exon_gateway_attempts_total[5m])), 1e-9)
+            > 0.25
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of attempts aborted on {{ $labels.namespace }}/{{ $labels.route }}/{{ $labels.rule }}"
+          description: "A large share of upstream attempts hit the adaptive timer. Expected during grey failures; sustained, it signals a degraded replica."
+      - alert: ExonUnavailableRequests
+        expr: |
+          sum by (namespace, route, rule) (rate(exon_gateway_requests_total{outcome="unavailable"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "exon returns 503 (no healthy endpoints) on {{ $labels.namespace }}/{{ $labels.route }}/{{ $labels.rule }}"
+      - alert: ExonRouterReloadFailures
+        expr: increase(exon_router_reloads_total{result="error"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "exon rejected a router snapshot; the last-known-good router is still serving"
+          description: "Check exon logs and Gateway/HTTPRoute/ExonPolicy status conditions for the rejected configuration."

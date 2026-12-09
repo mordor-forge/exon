@@ -1,0 +1,31 @@
+# Data-plane + metrics Service. ClusterIP keeps it LoadBalancer-agnostic:
+# expose it with your own LoadBalancer, NodePort, Ingress or mesh proxy.
+apiVersion: v1
+kind: Service
+metadata:
+  name: exon
+  namespace: exon-system
+  labels:
+    app.kubernetes.io/name: exon
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9090"
+    prometheus.io/path: /metrics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: exon
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+      appProtocol: kubernetes.io/h2c
+    - name: https
+      port: 443
+      targetPort: https
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP

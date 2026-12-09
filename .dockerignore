@@ -1,0 +1,10 @@
+# Only Go sources are needed; the final image contains just the binaries.
+# testdata/ stays in the context in case exonctl embeds golden vectors.
+.git
+.github
+bin/
+dist/
+docs/
+examples/
+config/
+**/*_test.go

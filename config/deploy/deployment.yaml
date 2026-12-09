@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: exon
+  namespace: exon-system
+  labels:
+    app.kubernetes.io/name: exon
+    app.kubernetes.io/component: gateway
+spec:
+  # Every replica watches the cluster, compiles the router and serves
+  # traffic; leader election only gates .status writes.
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: exon
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: exon
+        app.kubernetes.io/component: gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: exon
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: exon
+          image: ghcr.io/mordor-forge/exon:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+            - --gateway-class=exon
+            - --leader-elect
+            - --leader-election-namespace=$(POD_NAMESPACE)
+            - --http-addr=:8080
+            - --https-addr=:8443
+            - --metrics-addr=:9090
+            - --health-addr=:8081
+            - --status-sync-interval=10s
+            - --shutdown-timeout=30s
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: GOMEMLIMIT
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault

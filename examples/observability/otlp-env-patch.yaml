@@ -1,0 +1,20 @@
+# Optional strategic-merge patch enabling OTLP/HTTP export (metrics + spans).
+# Point it at any OTLP/HTTP receiver: an OpenTelemetry Collector, or e.g.
+# VictoriaMetrics single at http://vmsingle.monitoring.svc:8428/opentelemetry.
+#
+# Usage in a kustomization:
+#   patches:
+#     - path: otlp-env-patch.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: exon
+  namespace: exon-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: exon
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability.svc:4318

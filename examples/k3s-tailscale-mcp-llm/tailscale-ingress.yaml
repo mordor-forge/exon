@@ -1,0 +1,20 @@
+# Exposes the exon data plane on the Tailscale network as machine "ai-gateway". The
+# Ingress must live next to the exon Service (namespace exon-system).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-gateway
+  namespace: exon-system
+  # Optional HA: attach to a Tailscale ProxyGroup instead of a per-Ingress proxy.
+  # annotations:
+  #   tailscale.com/proxy-group: ingress-proxies
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: exon
+      port:
+        name: http
+  tls:
+    - hosts:
+        - ai-gateway
