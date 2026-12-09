@@ -10,7 +10,8 @@ it does, BPRG chooses the timeout; if it would hurt, BPRG keeps the timer off.
 
 ```
 client ──> exon data plane ──> Service endpoints / ExternalBackend URLs
-             │  (RFC 9728 metadata → AuthPolicy → AIGuardPolicy → BPRG)
+             │  (RFC 9728 metadata → AuthPolicy → ModelRouterPolicy →
+             │   AIGuardPolicy → credential pool → BPRG)
              │   ▲
              │   └── CompiledRouter (immutable, swapped atomically)
              ▼
@@ -19,7 +20,8 @@ client ──> exon data plane ──> Service endpoints / ExternalBackend URLs
 
 - **Controller** (`exon serve`): watches GatewayClass, Gateway, HTTPRoute,
   Service, EndpointSlice, ReferenceGrant, Secret metadata and the exon CRDs
-  `ExonPolicy`, `ExternalBackend`, `AuthPolicy` and `AIGuardPolicy`. It compiles them into an immutable router
+  `ExonPolicy`, `ExternalBackend`, `AuthPolicy`, `AIGuardPolicy` and
+  `ModelRouterPolicy`. It compiles them into an immutable router
   and swaps it in atomically. Every replica serves traffic. Leader election
   gates only `.status` writes.
 - **Standalone** (`exon standalone`): the same data plane, configured from a
@@ -376,6 +378,82 @@ or Caddy), set both `ExternalBackend.spec.tls.serverName` and a Gateway API
 When a referenced Secret disappears, exon keeps serving the last-known-good
 pool.
 
+#### `credentialPool` (multi-key BYOK and OAuth credentials)
+
+`spec.credentialPool` replaces `authHeaders` with an ordered pool of up to
+32 credential slots. Each request leases one slot; its headers are applied
+last, so the slot always wins over route filters and `authHeaders`.
+
+| Field | Purpose |
+|---|---|
+| `slots[].name` | Unique, `^[a-zA-Z0-9._-]{1,64}$`; used in metrics, status and `X-Exon-Credential-Slot` |
+| `slots[].type` | `StaticHeader`, `OAuth2Refresh`, `OAuth2ClientCredentials` or `SecretToken`; exactly the matching block must be set |
+| `slots[].tenants` | Pins the slot to `AuthPolicy` tenants. Pinned slots are tried first, then shared ones (unless `disableSharedFallback`). |
+| `slots[].cooldownOnStatus` | Statuses that put the slot on cooldown (default `429`) |
+| `slots[].tier`, `disabled`, `extraHeaders`, `extraSecretHeaders` | Informational tier, kill switch, static and Secret-backed extra headers |
+| `maxFailoverAttempts` | Pre-commit retries on the next slot after a cooldown status (0 to 4, default 2) |
+| `maxFailoverBodyBytes` | Request body buffered so a failover can replay it (default 1 MiB, max 16 MiB) |
+| `defaultCooldown` / `maxCooldown` | Cooldown when `Retry-After` is absent (default 60s), and its upper clamp (default 15m) |
+
+- **Cooldowns** honour `Retry-After` (seconds or HTTP date), clamped to
+  `[1s, maxCooldown]`. Slot state is keyed by backend, slot and credential
+  fingerprint, so it survives reloads but resets when the key changes.
+  A credential failover is never fed to BPRG.
+- **Exhaustion:** every eligible slot cooling down gets `429
+  credentials_exhausted` with `Retry-After`; no usable slot at all gets
+  `503 credentials_unavailable`.
+- **`OAuth2Refresh` / `OAuth2ClientCredentials`** refresh access tokens in
+  memory with single-flight, a `refreshSkew` margin, no redirects, a 64 KiB
+  response cap and a redacted token URL. A rotated refresh token is kept in
+  memory only: exon never writes Secrets.
+- **`SecretToken`** reads an access token (and optional expiry) that an
+  external syncer rotates in a Secret; changes hot-reload through the
+  Secret watch.
+- A missing Secret only invalidates its own slot (`ResolvedRefs=False`
+  names it); a pool with no usable slot fails closed with `503`.
+
+Every token type redacts itself in logs (`slog.LogValuer`, `fmt.Stringer`,
+`fmt.GoStringer` all return `[REDACTED]`).
+
+### `ModelRouterPolicy` (short names `mrpol` and `mr`)
+
+Routes OpenAI- and Anthropic-style requests by their JSON `model` to
+provider targets, with failover and optional schema translation. It
+attaches to an `HTTPRoute` (optionally a `sectionName`); the attached rule
+needs no `backendRefs`.
+
+| Field | Purpose |
+|---|---|
+| `targetRefs[]` | `HTTPRoute`, optional `sectionName` (rule beats route; oldest policy wins a tie, the other gets `Accepted=False, Conflicted`) |
+| `routes[]` | `name`, `match` (`model` exact or `prefix*`, or `default: true`; optional `tenants` and `paths`), `advertisedModels`, `targets[]` (1 to 8) |
+| `targets[]` | `provider`, `backendRef` (`Service` with `port`, or `ExternalBackend`; cross-namespace needs a `ReferenceGrant`), `protocol`, `rewriteModel`, `pathOverride`, `hostOverride`, `defaultMaxTokens`, `extraHeaders` |
+| `protocol` | `Passthrough` (default), `OpenAIChatToAnthropic`, `AnthropicToOpenAIChat`, `OpenAIChatToGemini`, `OpenAIEmbeddingsToGemini` |
+| `modelsEndpoint` | `GET /v1/models` catalog (path configurable), filtered by the `AIGuardPolicy` allow-list |
+| `maxInspectBodyBytes` | Body inspected for `model` (default 1 MiB, `413` above) |
+| `maxTargetFailovers`, `failoverOnStatus` | Pre-commit failover to the next target (default 2 failovers on `429`, `502`, `503`, `504`) |
+| `emitRoutingHeaders` | `X-Exon-Provider`, `X-Exon-Model`, `X-Exon-Credential-Slot`, cache-token headers (default on) |
+| `passThroughUnmatchedPaths` | Let non-write requests that are not the catalog reach the rule's static backends |
+
+Request order: `AuthPolicy` → model resolution (exact > longest prefix >
+`default`) → `AIGuardPolicy` on the public model (clamping happens before
+translation) → target and credential selection → BPRG. Failover happens
+only before response headers are sent downstream, on a listed status, a
+dial error, a cold or empty backend, or an unavailable credential pool.
+
+- **Passthrough** streams the upstream bytes untouched and taps usage from
+  JSON bodies and the final SSE events.
+- **Translated** routes send `Accept-Encoding: identity`, flush each SSE
+  frame as it is translated, map cache hits to the canonical usage fields
+  and attach the provider's original usage as `usage.x_exon_provider_usage`.
+  A rewritten model is validated before it enters a Gemini path (no `/`,
+  `..`, `?` or `#`).
+- Errors use the OpenAI error envelope: `400 invalid_json`,
+  `model_required`, `404 model_not_found`, `413`, `502 translate_error`,
+  `503 policy_error` (an invalid policy fails closed on its targets).
+
+Conditions: `Accepted`, `ResolvedRefs`, `Programmed`. See
+[`examples/multi-provider-byok/`](examples/multi-provider-byok/).
+
 ## Standalone mode
 
 ```sh
@@ -386,7 +464,11 @@ The YAML schema mirrors the IR: `listen`, `routes[].rules[]` with matches and
 `policy`, `backends[]`, and `policies[]` that use the same fields as
 `ExonPolicy.spec`. `authPolicies[]` and `aiGuardPolicies[]` (`name` +
 `spec`, same fields as the CRDs) attach by name through `authPolicy` /
-`aiGuardPolicy` on a route or rule; the rule-level value wins. In
+`aiGuardPolicy` on a route or rule; the rule-level value wins. A route or
+rule `modelRouter` takes the `ModelRouterPolicy` spec inline (backend refs
+name standalone `backends[]`), and `backends[].credentialPool` takes the
+`credentialPool` spec, with Secret refs resolved to files relative to the
+config file. Unresolvable slots fail the load in standalone mode. In
 standalone mode a private IdP CA comes from `authPolicies[].jwksCAFile`
 instead of `jwt.tls.caSecretRef`. The file reloads on `SIGHUP` and on content change (polled
 every `--reload-interval`). See
@@ -396,7 +478,7 @@ every `--reload-interval`). See
 
 | Kind | Details |
 |---|---|
-| Prometheus metrics (`:9090/metrics`) | Gateway counters: `exon_gateway_requests_total`, `exon_gateway_attempts_total`, `exon_gateway_unmatched_requests_total`, `exon_router_reloads_total`; histogram `exon_gateway_request_duration_seconds`. Per-rule governor gauges: `exon_governor_mode`, `exon_governor_active_tau_seconds`, `exon_governor_timer_active`, `exon_governor_mu_hat`, `exon_governor_t_f_hat_seconds`, `exon_governor_t_s_hat_seconds`, `exon_governor_cv_mix2_hat`, `exon_governor_delta_sep`, `exon_governor_rho_est`, `exon_governor_leak_est`, `exon_governor_pred_rho_eff`, `exon_governor_pred_a_work`, `exon_governor_pred_goodput_per_second`, `exon_governor_events`. Guards: `exon_auth_decisions_total{namespace,route,rule,outcome,reason}`, `exon_jwks_refresh_total{issuer,outcome}`, `exon_aiguard_decisions_total{namespace,route,rule,tenant,outcome,reason}`, gauges `exon_aiguard_inflight` and `exon_aiguard_queue_depth`. Guard denials count as `outcome="denied"` in `exon_gateway_requests_total`. Each request records at most one auth and one guard decision (a later `413`, cold-backend `503` or expiry replaces the admission verdict). The guard `reason` enum adds `policy_error` (invalid `AIGuardPolicy`). The `issuer` label never carries userinfo, query or fragment. |
+| Prometheus metrics (`:9090/metrics`) | Gateway counters: `exon_gateway_requests_total`, `exon_gateway_attempts_total`, `exon_gateway_unmatched_requests_total`, `exon_router_reloads_total`; histogram `exon_gateway_request_duration_seconds`. Per-rule governor gauges: `exon_governor_mode`, `exon_governor_active_tau_seconds`, `exon_governor_timer_active`, `exon_governor_mu_hat`, `exon_governor_t_f_hat_seconds`, `exon_governor_t_s_hat_seconds`, `exon_governor_cv_mix2_hat`, `exon_governor_delta_sep`, `exon_governor_rho_est`, `exon_governor_leak_est`, `exon_governor_pred_rho_eff`, `exon_governor_pred_a_work`, `exon_governor_pred_goodput_per_second`, `exon_governor_events`. Guards: `exon_auth_decisions_total{namespace,route,rule,outcome,reason}`, `exon_jwks_refresh_total{issuer,outcome}`, `exon_aiguard_decisions_total{namespace,route,rule,tenant,outcome,reason}`, gauges `exon_aiguard_inflight` and `exon_aiguard_queue_depth`. Guard denials count as `outcome="denied"` in `exon_gateway_requests_total`. Each request records at most one auth and one guard decision (a later `413`, cold-backend `503` or expiry replaces the admission verdict). The guard `reason` enum adds `policy_error` (invalid `AIGuardPolicy`). The `issuer` label never carries userinfo, query or fragment. Credentials and models: `exon_credential_selections_total{backend,slot,outcome}`, `exon_credential_cooldowns_total{backend,slot,status}`, gauge `exon_credential_cooldown_active{backend,slot}`, `exon_oauth_refresh_total{backend,slot,outcome}`, `exon_model_route_decisions_total{namespace,route,rule,tenant,provider,model,outcome}` and `exon_ai_tokens_total{namespace,route,rule,tenant,provider,model,kind}`. `backend`, `slot`, `provider` and `model` only ever carry configured names (the `model` label is the route name) or `other`/`none`, never a client-supplied string; series of removed backends and routes are dropped on reload. |
 | OTLP/HTTP | Metrics and spans, enabled with `--otlp-endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT` |
 | [`examples/observability/`](examples/observability/) | `VMServiceScrape`, `ServiceMonitor`, an OTLP env patch, and `alerts.yaml` (sustained `BLOCKED_OVERLOAD` or `BLOCKED_INVERSION`, predicted utilization near `rho_crit`, high abort rate, unavailable requests, router reload failures) |
 
@@ -683,10 +765,12 @@ API server and never touches your current kube context. When running
 | `internal/golden` | golden-vector replay |
 | `internal/auth` | `AuthPolicy` engine: JWS/JWKS, RFC 9728, trusted headers |
 | `internal/aiguard` | `AIGuardPolicy` engine: body cap, FIFO limiter, LLM inspection |
-| `api/v1alpha1` | `ExonPolicy`, `ExternalBackend`, `AuthPolicy` and `AIGuardPolicy` types |
+| `internal/credpool` | credential pools: slots, cooldowns, OAuth2 refresh (stdlib only) |
+| `internal/aimodel` | model routing, catalog and schema translation (stdlib only) |
+| `api/v1alpha1` | `ExonPolicy`, `ExternalBackend`, `AuthPolicy`, `AIGuardPolicy` and `ModelRouterPolicy` types |
 | `cmd/exon`, `cmd/exonctl` | binaries |
 | `config/` | CRDs, RBAC and the vendor-neutral deploy |
-| `examples/` | `standalone-local`, `observability`, `k3s-tailscale-mcp-llm` |
+| `examples/` | `standalone-local`, `observability`, `k3s-tailscale-mcp-llm`, `multi-provider-byok` |
 
 ## License
 
