@@ -1,7 +1,8 @@
 // Package router holds the pure routing intermediate representation shared by
 // the Kubernetes controller and standalone mode, and compiles it into an
-// immutable, lock-free CompiledRouter. It imports only the standard library
-// and pkg/bprg.
+// immutable, lock-free CompiledRouter. It imports only the standard library,
+// pkg/bprg and the stdlib-only internal/auth and internal/aiguard packages
+// (never Kubernetes client code).
 package router
 
 import (
@@ -9,6 +10,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/mordor-forge/exon/internal/aiguard"
+	"github.com/mordor-forge/exon/internal/auth"
 	"github.com/mordor-forge/exon/pkg/bprg"
 )
 
@@ -105,6 +108,12 @@ type RouteRule struct {
 	// 500.
 	InvalidBackendWeight int32
 	Policy               *PolicyConfig // nil: plain single-attempt proxying
+	// Auth is the attached AuthPolicy (nil: unauthenticated). A policy that
+	// failed to compile is represented by auth.FailClosedConfig, never by
+	// nil, so a broken policy can never expose the rule.
+	Auth *auth.Config
+	// Guard is the attached AIGuardPolicy (nil: no admission guards).
+	Guard *aiguard.Config
 
 	// Order breaks precedence ties (lower wins); typically route creation
 	// order. Compile falls back to the IR slice order.

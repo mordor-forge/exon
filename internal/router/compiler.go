@@ -5,12 +5,15 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/textproto"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/mordor-forge/exon/internal/aiguard"
+	"github.com/mordor-forge/exon/internal/auth"
 	"github.com/mordor-forge/exon/pkg/bprg"
 )
 
@@ -26,6 +29,10 @@ type CompiledRule struct {
 	Policy          *PolicyConfig
 	Governor        *bprg.GovernorHandle // nil when Policy is nil
 	Picker          *Picker
+	// Auth authenticates and authorizes every request (nil: none).
+	Auth *auth.Gate
+	// Guard runs the AIGuardPolicy admission pipeline (nil: none).
+	Guard *aiguard.Gate
 	// InvalidFraction is the share of requests that must be answered with
 	// 500 because their weighted backendRef slot is invalid (1 when every
 	// backendRef is invalid).
@@ -63,6 +70,44 @@ type CompiledRouter struct {
 	rules      []*CompiledRule
 	certs      map[string]*tls.Certificate
 	defCert    *tls.Certificate
+	// meta indexes RFC 9728 protected-resource metadata paths. It is
+	// consulted before route matching so metadata is always served by exon
+	// and never forwarded upstream.
+	meta map[string][]metaEntry
+}
+
+// metaEntry serves one rule's RFC 9728 metadata on its hostnames.
+type metaEntry struct {
+	rule   *CompiledRule
+	hosts  []string // normalized patterns; empty matches any host
+	protos Protocol
+}
+
+// MatchMetadata returns the rule whose RFC 9728 metadata path equals the
+// request path on a matching host and listener protocol, or nil.
+func (c *CompiledRouter) MatchMetadata(r *http.Request, proto Protocol) *CompiledRule {
+	if len(c.meta) == 0 {
+		return nil
+	}
+	es, ok := c.meta[r.URL.Path]
+	if !ok {
+		return nil
+	}
+	host := normalizeHost(r.Host)
+	for _, e := range es {
+		if e.protos&proto == 0 {
+			continue
+		}
+		if len(e.hosts) == 0 {
+			return e.rule
+		}
+		for _, h := range e.hosts {
+			if hostMatches(h, host) {
+				return e.rule
+			}
+		}
+	}
+	return nil
 }
 
 // Rules returns every compiled rule (read-only).
@@ -107,10 +152,34 @@ func (c *CompiledRouter) Certificate(serverName string) (*tls.Certificate, error
 // capacity are validated first, and reg is only touched once nothing can
 // fail. A rejected snapshot therefore never replaces or adds handles.
 func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, error) {
+	return CompileWith(ir, Registries{Governors: reg})
+}
+
+// Registries hold the long-lived runtime state that survives router
+// reloads: learned governors, JWKS caches and admission limiters.
+type Registries struct {
+	Governors *bprg.PartitionedRegistry
+	// Auth shares JWKS caches across rules and reloads (nil: a private
+	// registry is created per Compile).
+	Auth *auth.Registry
+	// Guard preserves live concurrency limiters across reloads (nil: a
+	// private registry is created per Compile).
+	Guard *aiguard.Registry
+}
+
+// CompileWith is Compile with explicit runtime registries.
+func CompileWith(ir *SnapshotIR, regs Registries) (*CompiledRouter, error) {
 	if ir == nil {
 		return nil, errors.New("router: nil snapshot")
 	}
-	c := &CompiledRouter{exact: map[string][]*matchEntry{}, certs: map[string]*tls.Certificate{}}
+	reg := regs.Governors
+	c := &CompiledRouter{exact: map[string][]*matchEntry{}, certs: map[string]*tls.Certificate{}, meta: map[string][]metaEntry{}}
+	type pendingGate struct {
+		cr     *CompiledRule
+		rr     *RouteRule
+		prefix string
+	}
+	var gates []pendingGate
 	var govs []pendingGov
 	checkedPools := map[string]bool{}
 	seen := map[string]Protocol{}
@@ -174,6 +243,9 @@ func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, er
 				}
 				cr.Policy = &pol
 				govs = append(govs, pendingGov{cr, pol.Governor})
+			}
+			if rr.Auth != nil || rr.Guard != nil {
+				gates = append(gates, pendingGate{cr, rr, rulePrefix(rr)})
 			}
 			byKey[rr.Key] = cr
 			c.rules = append(c.rules, cr)
@@ -289,7 +361,58 @@ func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, er
 	if err := acquireGovernors(reg, govs); err != nil {
 		return nil, err
 	}
+	// Everything validated: bind auth and guard gates (shared JWKS caches,
+	// preserved limiters) and index RFC 9728 metadata paths.
+	authReg, guardReg := regs.Auth, regs.Guard
+	for _, g := range gates {
+		if g.rr.Auth != nil {
+			if authReg == nil {
+				authReg = auth.NewRegistry(auth.RegistryOptions{})
+			}
+			g.cr.Auth = authReg.NewGate(g.rr.Auth, g.prefix)
+		}
+		if g.rr.Guard != nil {
+			if guardReg == nil {
+				guardReg = aiguard.NewRegistry()
+			}
+			g.cr.Guard = guardReg.NewGate(g.cr.Key, g.rr.Guard)
+		}
+	}
+	for ri := range ir.Rules {
+		rr := &ir.Rules[ri]
+		cr := byKey[rr.Key]
+		if cr == nil || cr.Auth == nil {
+			continue
+		}
+		p := cr.Auth.MetadataPath()
+		if p == "" {
+			continue
+		}
+		protos := rr.Protocols
+		if protos == 0 {
+			protos = ProtoAny
+		}
+		e := metaEntry{rule: cr, protos: protos}
+		for _, h := range rr.Hostnames {
+			h = strings.ToLower(strings.TrimSuffix(h, "."))
+			if h == "" || h == "*" {
+				e.hosts = nil
+				break
+			}
+			e.hosts = append(e.hosts, h)
+		}
+		c.meta[p] = append(c.meta[p], e)
+	}
 	return c, nil
+}
+
+// rulePrefix is the path prefix an AuthPolicy's RFC 9728 metadata path is
+// derived from: the rule's first path match ("/" when it has none).
+func rulePrefix(rr *RouteRule) string {
+	if len(rr.Matches) == 0 || rr.Matches[0].Path.Value == "" {
+		return "/"
+	}
+	return rr.Matches[0].Path.Value
 }
 
 // pendingGov is a validated governor binding not yet taken from the registry.
@@ -347,25 +470,48 @@ func (c *CompiledRouter) GovernorKeys() map[string]struct{} {
 
 // Table publishes CompiledRouter snapshots through an atomic pointer.
 type Table struct {
-	ptr atomic.Pointer[CompiledRouter]
-	reg *bprg.PartitionedRegistry
-	mu  sync.Mutex
-	gen uint64
+	ptr   atomic.Pointer[CompiledRouter]
+	reg   *bprg.PartitionedRegistry
+	auth  *auth.Registry
+	guard *aiguard.Registry
+	mu    sync.Mutex
+	gen   uint64
 }
 
 // NewTable creates a table backed by reg, initially holding an empty router.
 func NewTable(reg *bprg.PartitionedRegistry) *Table {
-	if reg == nil {
-		reg = bprg.NewPartitionedRegistry(0)
+	return NewTableWith(Registries{Governors: reg})
+}
+
+// NewTableWith creates a table backed by regs; nil registries are created.
+func NewTableWith(regs Registries) *Table {
+	if regs.Governors == nil {
+		regs.Governors = bprg.NewPartitionedRegistry(0)
 	}
-	t := &Table{reg: reg}
-	empty, _ := Compile(&SnapshotIR{}, reg)
+	if regs.Auth == nil {
+		regs.Auth = auth.NewRegistry(auth.RegistryOptions{})
+	}
+	if regs.Guard == nil {
+		regs.Guard = aiguard.NewRegistry()
+	}
+	t := &Table{reg: regs.Governors, auth: regs.Auth, guard: regs.Guard}
+	empty, _ := CompileWith(&SnapshotIR{}, t.registries())
 	t.ptr.Store(empty)
 	return t
 }
 
+func (t *Table) registries() Registries {
+	return Registries{Governors: t.reg, Auth: t.auth, Guard: t.guard}
+}
+
 // Registry returns the governor registry.
 func (t *Table) Registry() *bprg.PartitionedRegistry { return t.reg }
+
+// AuthRegistry returns the JWKS cache registry.
+func (t *Table) AuthRegistry() *auth.Registry { return t.auth }
+
+// GuardRegistry returns the admission limiter registry.
+func (t *Table) GuardRegistry() *aiguard.Registry { return t.guard }
 
 // Load returns the current snapshot (lock-free).
 func (t *Table) Load() *CompiledRouter { return t.ptr.Load() }
@@ -376,7 +522,7 @@ func (t *Table) Load() *CompiledRouter { return t.ptr.Load() }
 func (t *Table) Apply(ir *SnapshotIR) (*CompiledRouter, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	c, err := Compile(ir, t.reg)
+	c, err := CompileWith(ir, t.registries())
 	if err != nil {
 		return t.ptr.Load(), err
 	}
@@ -384,5 +530,17 @@ func (t *Table) Apply(ir *SnapshotIR) (*CompiledRouter, error) {
 	c.Generation = t.gen
 	t.ptr.Store(c)
 	t.reg.Retain(c.GovernorKeys())
+	var gates []*auth.Gate
+	guards := map[string]struct{}{}
+	for _, r := range c.rules {
+		if r.Auth != nil {
+			gates = append(gates, r.Auth)
+		}
+		if r.Guard != nil {
+			guards[r.Key] = struct{}{}
+		}
+	}
+	t.auth.Retain(gates)
+	t.guard.Retain(guards)
 	return c, nil
 }
