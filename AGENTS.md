@@ -17,6 +17,8 @@ Bio-Proofreading Renewal Governor (`pkg/bprg`). Specs: `docs/spec/`.
 - `make test` / `make race` / `make vet` / `make lint`
 - `make replay` golden parity (`tol 1e-9`, must exit 0)
 - `make bench` microbenchmarks; `make simbench` SOTA gates
+  (`exonctl bench --seeds 24 --adversarial`, ~10 s, must exit 0)
+- `make envtest` real API server e2e (`KUBECONFIG=/dev/null`)
 - `make generate manifests` after editing `api/v1alpha1`
 - `make cross` amd64 + arm64 static builds
 
@@ -31,4 +33,8 @@ Bio-Proofreading Renewal Governor (`pkg/bprg`). Specs: `docs/spec/`.
   headers are committed downstream.
 - `config/deploy` must not depend on Prometheus/VictoriaMetrics CRDs.
 - No private hostnames, IPs or tokens anywhere; use `example.internal`.
+- Never run `exon serve` or kubectl against the ambient kube context; use
+  a throwaway kubeconfig or envtest.
+- Sim regimes (`internal/sim/regimes.go`) stay physically plausible; never
+  tune a workload to a gate without documenting why in README.
 - Run `gofmt`, `go vet ./...` and `go test -race ./...` before committing.
