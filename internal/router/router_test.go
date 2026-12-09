@@ -86,9 +86,27 @@ func TestPickerExclusionCycles(t *testing.T) {
 		t.Fatal("excludePreviousEndpoint violated")
 	}
 	ex.Add(second.Index)
-	third := p.Pick(0.1, &ex)
-	if third == nil || ex.Len() != 0 {
-		t.Fatal("exclusion should reset after all endpoints tried")
+	// Cycling restarts the set but never re-picks the endpoint just tried,
+	// whatever the variate.
+	for _, u := range []float64{0, 0.1, 0.5, 0.9, 0.999} {
+		cyc := ex
+		third := p.Pick(u, &cyc)
+		if third == nil || cyc.Len() != 1 || !cyc.Has(second.Index) {
+			t.Fatalf("u=%v: exclusion should reset to {last} after all endpoints tried (len %d)", u, cyc.Len())
+		}
+		if third.Index == second.Index {
+			t.Fatalf("u=%v: cycle re-picked the endpoint just tried (%d)", u, third.Index)
+		}
+	}
+	// A single-endpoint pool keeps returning its only endpoint.
+	single := newPicker([]BackendRef{{BackendID: "solo", Weight: 1}}, map[string]*BackendPool{"solo": pool("solo", "s:80")})
+	var sx Exclusion
+	for range 3 {
+		ep := single.Pick(0.5, &sx)
+		if ep == nil {
+			t.Fatal("single-endpoint picker returned nil")
+		}
+		sx.Add(ep.Index)
 	}
 	empty := newPicker(nil, nil)
 	if empty.Pick(0.5, nil) != nil {

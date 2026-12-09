@@ -26,10 +26,12 @@ type Exclusion struct {
 	small uint64
 	more  []uint64
 	n     int
+	last  int // most recently added index + 1 (0: none)
 }
 
 // Add marks endpoint index i as attempted.
 func (e *Exclusion) Add(i int) {
+	e.last = i + 1
 	if e.Has(i) {
 		return
 	}
@@ -62,6 +64,7 @@ func (e *Exclusion) Reset() {
 	e.small = 0
 	clear(e.more)
 	e.n = 0
+	e.last = 0
 }
 
 func endpointHash(id string) string {
@@ -110,12 +113,34 @@ func (p *Picker) Endpoints() []PickedEndpoint { return p.eps }
 
 // Pick chooses an endpoint using the uniform variate u in [0, 1), skipping
 // excluded endpoints. When every endpoint is excluded the exclusion set is
-// reset so attempts cycle cleanly. It returns nil when there are no
-// endpoints.
+// reset so attempts cycle, but the most recently tried endpoint stays
+// excluded so consecutive attempts never land on the same replica (unless
+// it is the only one). It returns nil when there are no endpoints.
 func (p *Picker) Pick(u float64, ex *Exclusion) *PickedEndpoint {
 	if len(p.eps) == 0 {
 		return nil
 	}
+	if ep := p.pick(u, ex); ep != nil {
+		return ep
+	}
+	if ex == nil {
+		return nil
+	}
+	last := ex.last - 1
+	ex.Reset()
+	if last >= 0 && len(p.eps) > 1 {
+		ex.Add(last)
+		if ep := p.pick(u, ex); ep != nil {
+			return ep
+		}
+		ex.Reset()
+	}
+	return p.pick(u, nil)
+}
+
+// pick is one weighted draw over the non-excluded endpoints; nil when none
+// carries weight.
+func (p *Picker) pick(u float64, ex *Exclusion) *PickedEndpoint {
 	total := 0.0
 	for i := range p.eps {
 		if ex == nil || !ex.Has(i) {
@@ -123,10 +148,7 @@ func (p *Picker) Pick(u float64, ex *Exclusion) *PickedEndpoint {
 		}
 	}
 	if total <= 0 {
-		if ex != nil {
-			ex.Reset()
-		}
-		return p.Pick(u, nil)
+		return nil
 	}
 	target := u * total
 	last := -1
