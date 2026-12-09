@@ -9,3 +9,5 @@ coverage.txt
 *.pem
 *.key
 .DS_Store
+/exon
+/exonctl
