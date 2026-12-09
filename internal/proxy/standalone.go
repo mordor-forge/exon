@@ -127,6 +127,19 @@ type AuthHeaderSpec struct {
 	ValueFrom *ValueSource `json:"valueFrom,omitempty"`
 }
 
+// LogValue implements slog.LogValuer, redacting an inline value.
+func (a AuthHeaderSpec) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("header", a.Header), slog.Bool("inlineValue", a.Value != ""))
+}
+
+// String implements fmt.Stringer, redacting an inline value.
+func (a AuthHeaderSpec) String() string {
+	return fmt.Sprintf("AuthHeaderSpec{Header:%s InlineValue:%v}", a.Header, a.Value != "")
+}
+
+// GoString redacts under %#v too.
+func (a AuthHeaderSpec) GoString() string { return a.String() }
+
 // StandaloneBackend corresponds to an ExternalBackend.
 type StandaloneBackend struct {
 	Name      string `json:"name"`
@@ -177,7 +190,9 @@ func resolveValue(vs *ValueSource, baseDir string) (string, error) {
 		if !ok {
 			return "", fmt.Errorf("environment variable %s not set", vs.Env)
 		}
-		return v, nil
+		// Secrets pasted into env files often carry a trailing newline,
+		// which would corrupt the injected header.
+		return strings.TrimRight(v, "\r\n"), nil
 	case vs.File != "":
 		b, err := os.ReadFile(resolvePath(baseDir, vs.File))
 		if err != nil {
@@ -235,7 +250,11 @@ func (c *StandaloneConfig) ToIR(baseDir string) (*router.SnapshotIR, error) {
 		for _, e := range b.Endpoints {
 			u, err := url.Parse(e.URL)
 			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-				return nil, fmt.Errorf("backend %q: invalid endpoint url %q", b.Name, e.URL)
+				// Never echo the URL: it may embed credentials.
+				return nil, fmt.Errorf("backend %q: invalid endpoint url (want http(s)://host[:port])", b.Name)
+			}
+			if u.User != nil {
+				return nil, fmt.Errorf("backend %q: endpoint url must not embed credentials; use authHeaders", b.Name)
 			}
 			w := int32(1)
 			if e.Weight != nil {

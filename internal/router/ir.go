@@ -5,6 +5,8 @@
 package router
 
 import (
+	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/mordor-forge/exon/pkg/bprg"
@@ -118,6 +120,19 @@ type AuthHeader struct {
 	Value string
 }
 
+// LogValue implements slog.LogValuer, redacting the secret value.
+func (a AuthHeader) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("name", a.Name), slog.String("value", redacted))
+}
+
+// String implements fmt.Stringer, redacting the secret value.
+func (a AuthHeader) String() string { return "AuthHeader{" + a.Name + ": " + redacted + "}" }
+
+// GoString redacts the value under %#v too.
+func (a AuthHeader) GoString() string { return a.String() }
+
+const redacted = "[REDACTED]"
+
 // TransportConfig configures the upstream connection pool of a backend.
 type TransportConfig struct {
 	EnableH2C           bool
@@ -177,6 +192,25 @@ type TelemetryConfig struct {
 	RhoIsEffective bool
 	PollInterval   time.Duration
 }
+
+// LogValue implements slog.LogValuer, redacting the Authorization value.
+func (t TelemetryConfig) LogValue() slog.Value {
+	return slog.GroupValue(slog.Int("mode", int(t.Mode)), slog.String("query", t.Query),
+		slog.Bool("auth", t.AuthHeader != ""), slog.Duration("pollInterval", t.PollInterval))
+}
+
+// String implements fmt.Stringer, redacting the Authorization value.
+func (t TelemetryConfig) String() string {
+	auth := ""
+	if t.AuthHeader != "" {
+		auth = redacted
+	}
+	return fmt.Sprintf("TelemetryConfig{Mode:%d Query:%q AuthHeader:%s RhoIsEffective:%v PollInterval:%s}",
+		t.Mode, t.Query, auth, t.RhoIsEffective, t.PollInterval)
+}
+
+// GoString redacts under %#v too.
+func (t TelemetryConfig) GoString() string { return t.String() }
 
 // IdempotencyConfig is the fail-closed retry eligibility gate.
 type IdempotencyConfig struct {

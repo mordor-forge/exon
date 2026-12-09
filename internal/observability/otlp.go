@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"io"
 	"math"
 	"net/http"
 	"strings"
@@ -79,7 +80,9 @@ func NewExporter(cfg OTLPConfig, reg *Registry) *Exporter {
 		cfg.Timeout = 5 * time.Second
 	}
 	if cfg.Client == nil {
-		cfg.Client = &http.Client{Timeout: cfg.Timeout}
+		cfg.Client = &http.Client{Timeout: cfg.Timeout,
+			// Never follow a redirect with telemetry payloads.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	if !cfg.ExportMetrics && !cfg.ExportTraces {
 		cfg.ExportMetrics, cfg.ExportTraces = true, true
@@ -140,6 +143,8 @@ func (e *Exporter) post(ctx context.Context, path string, body []byte) {
 		e.Failed.Add(1)
 		return
 	}
+	// Drain a bounded amount so the keep-alive connection can be reused.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		e.Failed.Add(1)

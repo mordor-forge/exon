@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -45,6 +46,28 @@ type Config struct {
 	Client     *http.Client
 }
 
+// LogValue implements slog.LogValuer without the Authorization value.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("queryURL", redactRawURL(c.QueryURL)), slog.String("query", c.Query),
+		slog.Bool("auth", c.AuthHeader != ""), slog.Duration("pollInterval", c.PollInterval))
+}
+
+// String implements fmt.Stringer without the Authorization value.
+func (c Config) String() string {
+	return fmt.Sprintf("telemetry.Config{QueryURL:%s Query:%q Auth:%v PollInterval:%s}",
+		redactRawURL(c.QueryURL), c.Query, c.AuthHeader != "", c.PollInterval)
+}
+
+// redactRawURL removes userinfo and the query string from a URL.
+func redactRawURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid url>"
+	}
+	u.User, u.RawQuery, u.Fragment = nil, "", ""
+	return u.String()
+}
+
 // MetricsAPIPoller polls a Prometheus-compatible instant query endpoint in
 // the background and serves the last fresh value lock-free.
 type MetricsAPIPoller struct {
@@ -73,7 +96,7 @@ func NewMetricsAPIPoller(cfg Config) *MetricsAPIPoller {
 		cfg.StaleAfter = 3 * cfg.PollInterval
 	}
 	if cfg.Client == nil {
-		cfg.Client = &http.Client{Timeout: cfg.Timeout}
+		cfg.Client = &http.Client{Timeout: cfg.Timeout, CheckRedirect: noRedirects}
 	}
 	return &MetricsAPIPoller{cfg: cfg, now: time.Now}
 }
@@ -200,7 +223,8 @@ func (p *MetricsAPIPoller) query(ctx context.Context) (float64, error) {
 	u := strings.TrimRight(p.cfg.QueryURL, "/") + "/api/v1/query?query=" + url.QueryEscape(p.cfg.Query)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return 0, err
+		// The URL may carry credentials (userinfo or query tokens).
+		return 0, fmt.Errorf("telemetry: invalid query URL: %w", redactURLError(err))
 	}
 	if p.cfg.AuthHeader != "" {
 		req.Header.Set("Authorization", p.cfg.AuthHeader)
@@ -219,6 +243,10 @@ func (p *MetricsAPIPoller) query(ctx context.Context) (float64, error) {
 	}
 	return ParseInstantQuery(body)
 }
+
+// noRedirects keeps the Authorization header from being replayed to
+// wherever a (possibly compromised or misconfigured) endpoint redirects.
+func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // redactURLError strips the query string (which may carry tokens) from
 // *url.Error messages.
