@@ -542,7 +542,7 @@ func IssuerSet(c *router.CompiledRouter) map[string]struct{} {
 			continue
 		}
 		if j := r.Auth.Config().JWT; j != nil {
-			out[j.Issuer] = struct{}{}
+			out[auth.RedactURL(j.Issuer)] = struct{}{}
 		}
 	}
 	return out
@@ -594,6 +594,7 @@ func (r *Reloader) Reload() error {
 					}
 					if r.Metrics != nil {
 						r.Metrics.Retain(RouteLabelSet(c))
+						r.Metrics.RetainIssuers(IssuerSet(c))
 					}
 				}
 			}

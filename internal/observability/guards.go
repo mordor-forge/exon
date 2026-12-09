@@ -4,6 +4,8 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/mordor-forge/exon/internal/auth"
 )
 
 // Auth decision outcomes (exon_auth_decisions_total{outcome}).
@@ -76,7 +78,12 @@ func (r *Registry) SetGuardSource(fn func() []GuardSample) {
 // JWKSRefresh counts one JWKS / discovery fetch for an issuer. Issuers come
 // from configuration, so the label set is bounded by the number of
 // configured AuthPolicies.
+//
+// The label is normalized with auth.RedactURL (no userinfo, query or
+// fragment), whatever the caller passes, so a credential-bearing URL can
+// never become a label value.
 func (r *Registry) JWKSRefresh(issuer string, ok bool) {
+	issuer = auth.RedactURL(issuer)
 	v, _ := r.jwks.Load(issuer)
 	if v == nil {
 		v, _ = r.jwks.LoadOrStore(issuer, new([2]atomic.Uint64))
@@ -89,9 +96,14 @@ func (r *Registry) JWKSRefresh(issuer string, ok bool) {
 }
 
 // RetainIssuers drops JWKS refresh series of issuers no longer configured.
+// keep is normalized like the labels.
 func (r *Registry) RetainIssuers(keep map[string]struct{}) {
+	norm := make(map[string]struct{}, len(keep))
+	for k := range keep {
+		norm[auth.RedactURL(k)] = struct{}{}
+	}
 	r.jwks.Range(func(k, _ any) bool {
-		if _, ok := keep[k.(string)]; !ok {
+		if _, ok := norm[k.(string)]; !ok {
 			r.jwks.Delete(k)
 		}
 		return true
