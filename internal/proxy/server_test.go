@@ -27,7 +27,7 @@ func TestServerStartCleansUpOnHTTPSBindFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer busy.Close()
+	defer func() { _ = busy.Close() }()
 	httpAddr := freeAddr(t)
 	h := NewHandler(router.NewTable(bprg.NewPartitionedRegistry(0)), NewHTTPTransportFactory(), observability.NewRegistry())
 	s := NewServer(ServerConfig{HTTPAddr: httpAddr, HTTPSAddr: busy.Addr().String()}, h)

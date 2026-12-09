@@ -38,7 +38,7 @@ func TestRuntimeRunReturnsAdminBindError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer busy.Close()
+	defer func() { _ = busy.Close() }()
 	for _, opts := range []Options{
 		{HTTPAddr: "127.0.0.1:0", MetricsAddr: busy.Addr().String()},
 		{HTTPAddr: "127.0.0.1:0", MetricsAddr: "127.0.0.1:0", HealthAddr: busy.Addr().String()},
@@ -106,8 +106,8 @@ func TestRuntimeNotReadyDuringDrain(t *testing.T) {
 	cancel()
 	waitFor(t, "readyz to fail during drain", func() bool { return readyz(rt) == http.StatusServiceUnavailable })
 	select {
-	case <-done:
-		t.Fatal("Run returned before the in-flight request drained")
+	case err := <-done:
+		t.Fatalf("Run returned (%v) before the in-flight request drained", err)
 	default:
 	}
 	unblock()
