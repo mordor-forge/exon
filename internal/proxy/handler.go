@@ -128,6 +128,7 @@ type requestState struct {
 	parentSpan [8]byte
 	reqSpan    [8]byte
 	tracing    bool
+	truncated  bool // upstream body broke after the response was committed
 }
 
 type attemptResult uint8
@@ -178,6 +179,13 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 	}
 	outcome := observability.ReqErr
 	defer func() {
+		if st.truncated {
+			// Headers said success but the body was cut short.
+			outcome = observability.ReqErr
+			if r.Context().Err() != nil {
+				outcome = observability.ReqAbort
+			}
+		}
 		if st.rm != nil {
 			st.rm.Request(outcome, st.idempotent, clk.Now().Sub(start).Seconds())
 		}
@@ -613,8 +621,22 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 				_ = rc.Flush()
 			}
 		}
-		if rerr != nil {
+		if rerr == io.EOF {
 			break
+		}
+		if rerr != nil {
+			// The upstream stream broke after headers were committed. Ending
+			// the handler normally would make net/http emit a clean
+			// terminating chunk / END_STREAM, so the client would mistake a
+			// truncated SSE or chunked body for a complete one. Abort the
+			// downstream stream instead (httputil.ReverseProxy contract).
+			st.truncated = true
+			if st.r.Context().Err() != nil {
+				return // client already gone
+			}
+			h.logger().Debug("upstream body truncated after commit; resetting downstream stream",
+				"route", st.rule.Key, "endpoint", ep.Hash, "error", errClass(rerr))
+			panic(http.ErrAbortHandler)
 		}
 	}
 	for k, vs := range resp.Trailer {
