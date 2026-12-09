@@ -335,17 +335,31 @@ func supportedAlg(a string) bool {
 	return false
 }
 
-// redactURL renders u as scheme://host/path without userinfo, query or
-// fragment.
-func redactURL(raw string) string {
+// RedactURL renders raw as scheme://host/path without userinfo, query or
+// fragment, for logs and metric labels. Unparsable or host-less input
+// yields the fixed placeholder "<invalid-url>", never the raw string.
+func RedactURL(raw string) string {
 	if raw == "" {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || u.Scheme == "" {
 		return "<invalid-url>"
 	}
 	return u.Scheme + "://" + u.Host + u.EscapedPath()
+}
+
+func redactURL(raw string) string { return RedactURL(raw) }
+
+// hasCtlOrSpace reports whether s holds ASCII control characters or
+// whitespace.
+func hasCtlOrSpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c <= ' ' || c == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // checkHTTPURL validates an absolute http(s) URL without credentials.
@@ -586,6 +600,12 @@ func buildJWT(s *JWTSpec, opts BuildOptions) (*JWTConfig, error) {
 	if err := checkHTTPURL("jwt.issuer", j.Issuer); err != nil {
 		return nil, err
 	}
+	// OIDC Discovery 1.0 §3: the issuer has no query or fragment (the
+	// discovery URL is built by appending a path), and a query would also
+	// leak into logs and the exon_jwks_refresh_total issuer label.
+	if strings.ContainsAny(j.Issuer, "?#") {
+		return nil, errors.New("jwt.issuer must not contain a query or fragment")
+	}
 	if j.JWKSURL != "" {
 		if err := checkHTTPURL("jwt.jwksURL", j.JWKSURL); err != nil {
 			return nil, err
@@ -636,6 +656,12 @@ func buildJWT(s *JWTSpec, opts BuildOptions) (*JWTConfig, error) {
 			j.Metadata.Enabled = *p.Enabled
 		}
 		if r := strings.TrimSpace(p.Resource); r != "" {
+			if hasCtlOrSpace(r) || strings.Contains(r, "#") {
+				return nil, errors.New("jwt.protectedResourceMetadata.resource must not contain whitespace, control characters or a fragment")
+			}
+			if u, err := url.Parse(r); err != nil || u.User != nil {
+				return nil, errors.New("jwt.protectedResourceMetadata.resource must be a URL without credentials")
+			}
 			j.Metadata.Resource = r
 		}
 		if as := trimAll(p.AuthorizationServers); len(as) > 0 {
@@ -648,8 +674,9 @@ func buildJWT(s *JWTSpec, opts BuildOptions) (*JWTConfig, error) {
 		}
 		j.Metadata.ScopesSupported = trimAll(p.ScopesSupported)
 		if mp := strings.TrimSpace(p.MetadataPath); mp != "" {
-			if !strings.HasPrefix(mp, "/") || strings.ContainsAny(mp, "?# \t\r\n\"") || len(mp) > 512 {
-				return nil, errors.New("jwt.protectedResourceMetadata.metadataPath must be an absolute path without query or fragment")
+			if !strings.HasPrefix(mp, "/.well-known/") || strings.ContainsAny(mp, "?#\"\\%") || hasCtlOrSpace(mp) ||
+				len(mp) > 512 || strings.Contains(mp, "//") || strings.Contains(mp+"/", "/./") || strings.Contains(mp+"/", "/../") {
+				return nil, errors.New("jwt.protectedResourceMetadata.metadataPath must be a normalized path under /.well-known/ without query or fragment")
 			}
 			if len(mp) > 1 {
 				mp = strings.TrimSuffix(mp, "/")

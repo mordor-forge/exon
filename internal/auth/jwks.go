@@ -127,6 +127,11 @@ func (r *Registry) Retain(live []*Gate) {
 	for k, c := range r.caches {
 		if !keep[c] {
 			delete(r.caches, k)
+			// In-flight fetches finish on their own; idle keep-alive
+			// connections to an issuer nobody uses any more are closed.
+			if c.client != nil {
+				c.client.CloseIdleConnections()
+			}
 		}
 	}
 }
@@ -212,10 +217,10 @@ func (c *keyCache) startFetchLocked() *fetchCall {
 		c.mu.Unlock()
 		call.err = err
 		if cb := c.reg.opts.OnRefresh; cb != nil {
-			cb(c.issuer, err == nil)
+			cb(RedactURL(c.issuer), err == nil)
 		}
 		if err != nil {
-			c.reg.opts.Logger.Warn("jwks refresh failed", "issuer", redactURL(c.issuer), "error", fetchErrClass(err))
+			c.reg.opts.Logger.Warn("jwks refresh failed", "issuer", RedactURL(c.issuer), "error", fetchErrClass(err))
 		}
 		close(call.done)
 	}()
@@ -238,10 +243,13 @@ func (c *keyCache) fresh(now time.Time) bool {
 // lookup returns the candidate keys for (kid, alg). It fetches
 // synchronously when the cache is empty or older than maxStale, refreshes
 // asynchronously when older than the refresh interval and forces one
-// rate-limited refresh for an unknown kid.
+// rate-limited refresh for an unknown kid. A key set fetched while this
+// lookup waited already is the newest one: it satisfies the forced refresh
+// (and starts its cooldown), so a cold start never hits the IdP twice.
 func (c *keyCache) lookup(ctx context.Context, kid, alg string) ([]*jwk, error) {
 	c.mu.Lock()
 	now := c.now()
+	waited := false
 	if !c.fresh(now) {
 		if c.lastFailed && c.inflight == nil && now.Sub(c.lastAttempt) < failedFetchBackoff {
 			c.mu.Unlock()
@@ -256,11 +264,14 @@ func (c *keyCache) lookup(ctx context.Context, kid, alg string) ([]*jwk, error) 
 			c.mu.Unlock()
 			return nil, errKeysUnavailable
 		}
+		waited = true
 	} else if now.Sub(c.fetchedAt) > c.refresh && c.inflight == nil && now.Sub(c.lastAttempt) >= failedFetchBackoff {
 		c.startFetchLocked() // stale-while-revalidate
 	}
 	cands := c.keys.candidates(kid, alg)
-	if len(cands) == 0 && kid != "" && (!c.forced || now.Sub(c.lastForced) >= c.reg.opts.ForcedRefreshCooldown) {
+	if len(cands) == 0 && kid != "" && waited {
+		c.forced, c.lastForced = true, now
+	} else if len(cands) == 0 && kid != "" && (!c.forced || now.Sub(c.lastForced) >= c.reg.opts.ForcedRefreshCooldown) {
 		c.forced, c.lastForced = true, now
 		call := c.startFetchLocked()
 		c.mu.Unlock()
@@ -359,6 +370,11 @@ func (c *keyCache) fetch(ctx context.Context) (*keySet, error) {
 	}
 	ks, err := parseJWKS(b)
 	if err != nil {
+		if c.jwksURL == "" { // a bad discovered jwks_uri must not stick
+			c.mu.Lock()
+			c.discovered = ""
+			c.mu.Unlock()
+		}
 		return nil, &fetchError{"invalid_jwks"}
 	}
 	return ks, nil
@@ -393,4 +409,4 @@ func (c *keyCache) discover(ctx context.Context) (string, error) {
 }
 
 // String renders the cache without URLs' query parts.
-func (c *keyCache) String() string { return fmt.Sprintf("jwks(%s)", redactURL(c.issuer)) }
+func (c *keyCache) String() string { return fmt.Sprintf("jwks(%s)", RedactURL(c.issuer)) }

@@ -15,6 +15,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -99,10 +100,20 @@ func decodeObject(b []byte) (map[string]json.RawMessage, error) {
 }
 
 // rawString decodes a JSON string member; ok is false when absent or not
-// a string.
+// a string. JSON null is not a string (encoding/json would silently leave
+// the target empty).
 func rawString(m map[string]json.RawMessage, k string) (string, bool) {
 	raw, ok := m[k]
 	if !ok {
+		return "", false
+	}
+	return jsonString(raw)
+}
+
+// jsonString decodes raw only if it is a JSON string literal.
+func jsonString(raw json.RawMessage) (string, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '"' {
 		return "", false
 	}
 	var s string
@@ -138,8 +149,8 @@ func rawStrings(m map[string]json.RawMessage, k string, split bool) ([]string, b
 	}
 	raw = bytes.TrimSpace(raw)
 	if len(raw) > 0 && raw[0] == '"' {
-		var s string
-		if json.Unmarshal(raw, &s) != nil {
+		s, ok := jsonString(raw)
+		if !ok {
 			return nil, false
 		}
 		if split {
@@ -147,14 +158,19 @@ func rawStrings(m map[string]json.RawMessage, k string, split bool) ([]string, b
 		}
 		return []string{s}, true
 	}
+	// Only an array of strings is accepted: null, numbers, objects and
+	// arrays holding null are rejected rather than coerced to "".
+	if len(raw) == 0 || raw[0] != '[' {
+		return nil, false
+	}
 	var arr []json.RawMessage
 	if json.Unmarshal(raw, &arr) != nil {
 		return nil, false
 	}
 	out := make([]string, 0, len(arr))
 	for _, e := range arr {
-		var s string
-		if json.Unmarshal(e, &s) != nil {
+		s, ok := jsonString(e)
+		if !ok {
 			return nil, false
 		}
 		out = append(out, s)
@@ -327,6 +343,8 @@ type rawJWK struct {
 	E   string `json:"e"`
 	X   string `json:"x"`
 	Y   string `json:"y"`
+	// KeyOps is nil when the member is absent (RFC 7517 §4.3).
+	KeyOps *[]string `json:"key_ops"`
 }
 
 // keySet is an immutable parsed JWKS.
@@ -377,6 +395,9 @@ func buildJWK(rk *rawJWK) *jwk {
 		return nil
 	}
 	if rk.Alg != "" && !supportedAlg(rk.Alg) {
+		return nil
+	}
+	if rk.KeyOps != nil && !slices.Contains(*rk.KeyOps, "verify") {
 		return nil
 	}
 	k := &jwk{kid: rk.Kid, kty: rk.Kty, crv: rk.Crv, alg: rk.Alg}
@@ -430,6 +451,12 @@ func buildJWK(rk *rawJWK) *jwk {
 		}
 		k.pub = ed25519.PublicKey(x)
 	default:
+		return nil
+	}
+	// An alg pin that contradicts the key type or curve (RSA key with
+	// alg ES256, P-256 with ES384, OKP with RS256) marks a broken or
+	// tampered JWK: skip it rather than guess.
+	if rk.Alg != "" && !k.compatible(rk.Alg) {
 		return nil
 	}
 	return k

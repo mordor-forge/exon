@@ -2,6 +2,7 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -192,11 +193,29 @@ func (g *Gate) metadataURL(r *http.Request) string {
 	if g.metaOrigin != "" {
 		return g.metaOrigin + g.metaPath
 	}
+	if !validHost(r.Host) {
+		return "" // never build a URL from an empty or hostile Host
+	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host + g.metaPath
+}
+
+// validHost reports whether h is a non-empty authority without
+// userinfo, path, quoting, whitespace or control characters.
+func validHost(h string) bool {
+	if h == "" || len(h) > 255 {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if c <= ' ' || c == 0x7f || strings.IndexByte("\"'/\\@?#<>`{}|^%", c) >= 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // quoteParam renders an auth-param quoted-string value safely.
@@ -219,7 +238,12 @@ func quoteParam(s string) string {
 	return b.String()
 }
 
+// challenge renders the RFC 6750 WWW-Authenticate value. TrustedHeaders-only
+// rules involve no bearer scheme, so they get none.
 func (g *Gate) challenge(r *http.Request, errCode, scope string) string {
+	if g.cfg != nil && g.cfg.Mode == ModeTrustedHeaders {
+		return ""
+	}
 	var b strings.Builder
 	b.WriteString(`Bearer realm="exon"`)
 	if errCode != "" {
@@ -254,6 +278,19 @@ func (g *Gate) deny(r *http.Request, reason Reason) *Denial {
 	}
 	return &Denial{Status: http.StatusServiceUnavailable, Reason: ReasonPolicyError, code: "temporarily_unavailable",
 		desc: "authorization is temporarily unavailable"}
+}
+
+// ErrTokenExpired is the context cause the data plane uses when a request
+// outlives its access token (exp + clockSkew).
+var ErrTokenExpired = errors.New("auth: access token expired")
+
+// DenyExpired returns the 401 invalid_token denial for a request whose
+// access token expired after it was admitted.
+func (g *Gate) DenyExpired(r *http.Request) *Denial {
+	if g == nil {
+		return (&Gate{}).deny(r, ReasonExpired)
+	}
+	return g.deny(r, ReasonExpired)
 }
 
 // principal is the authenticated (not yet authorized) caller.
@@ -425,11 +462,21 @@ func (g *Gate) verifyJWT(r *http.Request, p *principal) *Denial {
 			p.clientIDs = append(p.clientIDs, v)
 		}
 	}
-	if s, ok := rawString(claims, "scope"); ok {
-		p.scopes = append(p.scopes, strings.Fields(s)...)
+	// A present but malformed scope claim (null, number, array holding
+	// null) is a broken token, not "no scopes".
+	if _, has := claims["scope"]; has {
+		sc, ok := rawString(claims, "scope")
+		if !ok {
+			return g.deny(r, ReasonInvalidToken)
+		}
+		p.scopes = append(p.scopes, strings.Fields(sc)...)
 	}
-	if s, ok := rawStrings(claims, "scp", true); ok {
-		p.scopes = append(p.scopes, s...)
+	if _, has := claims["scp"]; has {
+		sc, ok := rawStrings(claims, "scp", true)
+		if !ok {
+			return g.deny(r, ReasonInvalidToken)
+		}
+		p.scopes = append(p.scopes, sc...)
 	}
 	return nil
 }
@@ -579,13 +626,21 @@ func (g *Gate) tenant(rule *Rule, p *principal) string {
 	return t
 }
 
-// PrepareUpstream strips every configured header from h (case-insensitive)
-// and injects the configured identity headers from id only.
+// PrepareUpstream is StripInbound followed by InjectIdentity.
 func (g *Gate) PrepareUpstream(h http.Header, id *Identity) {
-	c := g.cfg
-	if c == nil {
+	g.StripInbound(h)
+	g.InjectIdentity(h, id)
+}
+
+// StripInbound removes every client-supplied header the policy forbids
+// upstream (case-insensitive): configured stripHeaders (which include
+// Authorization unless forwardBearerToken and the default spoofable identity
+// headers) and any header named like a configured forward identity header.
+func (g *Gate) StripInbound(h http.Header) {
+	if g == nil || g.cfg == nil || h == nil {
 		return
 	}
+	c := g.cfg
 	fi := c.ForwardIdentity
 	for k := range h {
 		if slices.ContainsFunc(c.StripHeaders, func(s string) bool { return strings.EqualFold(s, k) }) ||
@@ -595,9 +650,15 @@ func (g *Gate) PrepareUpstream(h http.Header, id *Identity) {
 			delete(h, k)
 		}
 	}
-	if id == nil {
+}
+
+// InjectIdentity sets only the configured forward identity headers, from
+// the verified id. Values with CR, LF or NUL are never forwarded.
+func (g *Gate) InjectIdentity(h http.Header, id *Identity) {
+	if g == nil || g.cfg == nil || h == nil || id == nil {
 		return
 	}
+	fi := g.cfg.ForwardIdentity
 	set := func(name, v string) {
 		if name != "" && v != "" && !strings.ContainsAny(v, "\r\n\x00") {
 			h.Set(name, v)
