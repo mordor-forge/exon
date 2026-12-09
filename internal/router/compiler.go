@@ -211,22 +211,29 @@ func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, er
 		}
 		return c.wildcard[i].pattern < c.wildcard[j].pattern
 	})
+	var explicitDef, implicitDef *tls.Certificate
 	for _, tc := range ir.TLSCerts {
 		cert, err := tls.X509KeyPair(tc.CertPEM, tc.KeyPEM)
 		if err != nil {
 			return nil, fmt.Errorf("router: TLS certificate for %q: %w", tc.Hostname, err)
 		}
-		h := strings.ToLower(tc.Hostname)
+		// SNI never carries a trailing dot; normalize like request hosts.
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(tc.Hostname), "."))
 		if h == "" || h == "*" {
-			if c.defCert == nil {
-				c.defCert = &cert
+			// An explicit default always beats the implicit fallback.
+			if explicitDef == nil {
+				explicitDef = &cert
 			}
 			continue
 		}
 		c.certs[h] = &cert
-		if c.defCert == nil {
-			c.defCert = &cert
+		if implicitDef == nil {
+			implicitDef = &cert
 		}
+	}
+	c.defCert = explicitDef
+	if c.defCert == nil {
+		c.defCert = implicitDef
 	}
 	return c, nil
 }

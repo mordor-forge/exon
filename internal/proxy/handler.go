@@ -104,7 +104,9 @@ func isEligible(r *http.Request, p *router.PolicyConfig) bool {
 	if slices.Contains(p.Idempotency.SafeMethods, r.Method) || slices.Contains(p.Idempotency.AllowNonStandard, r.Method) {
 		return true
 	}
-	return p.Idempotency.IdempotencyKeyHeader != "" && r.Header.Get(p.Idempotency.IdempotencyKeyHeader) != ""
+	// A whitespace-only key is no key: it cannot deduplicate anything.
+	return p.Idempotency.IdempotencyKeyHeader != "" &&
+		strings.TrimSpace(r.Header.Get(p.Idempotency.IdempotencyKeyHeader)) != ""
 }
 
 // requestState carries per-request data through attempts.
@@ -267,6 +269,13 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 	var abortAt time.Time
 	attemptIdx := 0
 	for {
+		// The client may have left between attempts (e.g. while an aborted
+		// attempt was being torn down): never start another upstream
+		// request on its behalf.
+		if r.Context().Err() != nil {
+			outcome = observability.ReqAbort
+			return
+		}
 		ep := rule.Picker.Pick(mrand.Float64(), &ex)
 		var timeout time.Duration
 		bounded := false

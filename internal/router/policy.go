@@ -26,7 +26,10 @@ type PolicySpec struct {
 
 // IdempotencySpec configures the fail-closed retry eligibility gate.
 type IdempotencySpec struct {
-	SafeMethods                       []string `json:"safeMethods,omitempty"`
+	// SafeMethods: nil keeps the defaults; an explicit empty list makes
+	// no method eligible by itself (no omitempty, so [] survives a JSON
+	// round trip).
+	SafeMethods                       []string `json:"safeMethods"`
 	IdempotencyKeyHeader              string   `json:"idempotencyKeyHeader,omitempty"`
 	AllowNonStandardIdempotentMethods []string `json:"allowNonStandardIdempotentMethods,omitempty"`
 	MaxRetryBodyBytes                 *int64   `json:"maxRetryBodyBytes,omitempty"`
@@ -95,7 +98,11 @@ type GovernorSpec struct {
 const (
 	DefaultMaxRetryBodyBytes      int64 = 256 << 10
 	DefaultMaxResponseBufferBytes int64 = 1 << 20
-	DefaultPollInterval                 = 5 * time.Second
+	// MaxBufferBytes caps per-request buffers (request replay and response
+	// classification). Larger values would let one request pin gigabytes
+	// and overflow limit+1 arithmetic near MaxInt64.
+	MaxBufferBytes      int64 = 1 << 30
+	DefaultPollInterval       = 5 * time.Second
 )
 
 // DefaultSafeMethods are retry-eligible without opt-in.
@@ -171,14 +178,14 @@ func (s PolicySpec) Build(name, authHeader string) (PolicyConfig, error) {
 		p.DebugHeaders = *s.DebugHeaders
 	}
 	if i := s.Idempotency; i != nil {
-		if len(i.SafeMethods) > 0 {
+		if i.SafeMethods != nil {
 			p.Idempotency.SafeMethods = upperAll(i.SafeMethods)
 		}
 		p.Idempotency.IdempotencyKeyHeader = strings.TrimSpace(i.IdempotencyKeyHeader)
 		p.Idempotency.AllowNonStandard = upperAll(i.AllowNonStandardIdempotentMethods)
 		if i.MaxRetryBodyBytes != nil {
-			if *i.MaxRetryBodyBytes < 0 {
-				return p, errors.New("idempotency.maxRetryBodyBytes must be >= 0")
+			if *i.MaxRetryBodyBytes < 0 || *i.MaxRetryBodyBytes > MaxBufferBytes {
+				return p, fmt.Errorf("idempotency.maxRetryBodyBytes must be in [0, %d]", MaxBufferBytes)
 			}
 			p.Idempotency.MaxRetryBodyBytes = *i.MaxRetryBodyBytes
 		}
@@ -207,8 +214,8 @@ func (s PolicySpec) Build(name, authHeader string) (PolicyConfig, error) {
 			return p, fmt.Errorf("streaming.mode %q must be TTFB or Buffered", st.Mode)
 		}
 		if st.MaxResponseBufferBytes != nil {
-			if *st.MaxResponseBufferBytes < 0 {
-				return p, errors.New("streaming.maxResponseBufferBytes must be >= 0")
+			if *st.MaxResponseBufferBytes < 0 || *st.MaxResponseBufferBytes > MaxBufferBytes {
+				return p, fmt.Errorf("streaming.maxResponseBufferBytes must be in [0, %d]", MaxBufferBytes)
 			}
 			p.MaxResponseBufferBytes = *st.MaxResponseBufferBytes
 		}
