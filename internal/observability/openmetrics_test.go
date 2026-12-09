@@ -94,6 +94,22 @@ func TestHistogramRejectsNonFiniteAndNegativeDurations(t *testing.T) {
 	}
 }
 
+func TestRegistryRetainDropsDeletedRoutes(t *testing.T) {
+	reg := NewRegistry()
+	reg.Route("ns", "a", "0").Request(ReqOk, true, 0.01)
+	reg.Route("ns", "b", "0").Request(ReqOk, true, 0.01)
+	if n := reg.Retain(map[RouteLabels]struct{}{{"ns", "a", "0"}: {}}); n != 1 {
+		t.Fatalf("evicted %d, want 1", n)
+	}
+	var out bytes.Buffer
+	if err := WriteText(&out, reg.Collect(), false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), `route="b"`) || !strings.Contains(out.String(), `route="a"`) {
+		t.Fatalf("retain kept the wrong series:\n%s", out.String())
+	}
+}
+
 // TestOTLPHistogramNoUnderflowOnInconsistentSample feeds the encoder a
 // sample whose count lags its buckets (as a racy collector could produce).
 func TestOTLPHistogramNoUnderflowOnInconsistentSample(t *testing.T) {

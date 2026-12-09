@@ -375,6 +375,15 @@ func TelemetryConfigs(c *router.CompiledRouter) map[string]telemetry.Config {
 	return out
 }
 
+// RouteLabelSet returns the metric labels of every rule in c.
+func RouteLabelSet(c *router.CompiledRouter) map[observability.RouteLabels]struct{} {
+	out := map[observability.RouteLabels]struct{}{}
+	for _, r := range c.Rules() {
+		out[observability.RouteLabels{Namespace: r.Namespace, Route: r.Route, Rule: r.Rule}] = struct{}{}
+	}
+	return out
+}
+
 // GovernorSource lists the live governors of the table's current snapshot
 // for metrics collection.
 func GovernorSource(t *router.Table) func() []observability.GovernorSample {
@@ -401,6 +410,10 @@ type Reloader struct {
 	Metrics   *observability.Registry
 	Telemetry *telemetry.Manager
 	Logger    *slog.Logger
+	// Apply, when set (app.Runtime.Apply), compiles and swaps the snapshot
+	// and owns the reload bookkeeping (reload counter, telemetry pollers,
+	// metric and transport pruning). Otherwise Table.Apply is used.
+	Apply func(*router.SnapshotIR) (*router.CompiledRouter, error)
 
 	mu       sync.Mutex
 	lastHash [32]byte
@@ -420,20 +433,31 @@ func (r *Reloader) Reload() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cfg, raw, err := LoadStandaloneConfig(r.Path)
+	applied := false
 	if err == nil {
 		var ir *router.SnapshotIR
 		if ir, err = cfg.ToIR(filepath.Dir(r.Path)); err == nil {
-			var c *router.CompiledRouter
-			if c, err = r.Table.Apply(ir); err == nil {
+			if r.Apply != nil {
+				applied = true // Apply counts the reload itself
+				_, err = r.Apply(ir)
+			} else {
+				var c *router.CompiledRouter
+				if c, err = r.Table.Apply(ir); err == nil {
+					if r.Telemetry != nil {
+						r.Telemetry.Sync(TelemetryConfigs(c))
+					}
+					if r.Metrics != nil {
+						r.Metrics.Retain(RouteLabelSet(c))
+					}
+				}
+			}
+			if err == nil {
 				r.lastHash = sha256.Sum256(raw)
 				r.current = cfg
-				if r.Telemetry != nil {
-					r.Telemetry.Sync(TelemetryConfigs(c))
-				}
 			}
 		}
 	}
-	if r.Metrics != nil {
+	if r.Metrics != nil && !applied {
 		r.Metrics.RouterReload(err == nil)
 	}
 	if err != nil && r.Logger != nil {

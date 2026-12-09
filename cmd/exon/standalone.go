@@ -48,7 +48,7 @@ func runStandalone(ctx context.Context, args []string) error {
 		ShutdownTimeout: *shutdown,
 		Logger:          log,
 	})
-	rl := &proxy.Reloader{Path: *cfgPath, Table: rt.Table, Metrics: rt.Metrics, Telemetry: rt.Telemetry, Logger: log}
+	rl := &proxy.Reloader{Path: *cfgPath, Table: rt.Table, Metrics: rt.Metrics, Telemetry: rt.Telemetry, Logger: log, Apply: rt.Apply}
 	if err := rl.Reload(); err != nil {
 		return err
 	}

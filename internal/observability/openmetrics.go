@@ -137,6 +137,21 @@ func (r *Registry) Route(namespace, route, rule string) *RouteMetrics {
 	return v.(*RouteMetrics)
 }
 
+// Retain drops the series of every route rule not in keep. Call it after a
+// router reload so deleted routes stop exporting (and leaking) series.
+// Requests still in flight on a dropped rule update a detached counter.
+func (r *Registry) Retain(keep map[RouteLabels]struct{}) int {
+	n := 0
+	r.routes.Range(func(k, _ any) bool {
+		if _, ok := keep[k.(RouteLabels)]; !ok {
+			r.routes.Delete(k)
+			n++
+		}
+		return true
+	})
+	return n
+}
+
 // Unmatched counts requests that matched no route.
 func (r *Registry) Unmatched() { r.unmatched.Add(1) }
 
