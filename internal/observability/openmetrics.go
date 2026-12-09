@@ -74,6 +74,7 @@ type RouteMetrics struct {
 	count    atomic.Uint64
 	sumBits  atomic.Uint64
 	gc       guardCounters
+	ai       aiCounters
 }
 
 // Request records one finished request.
@@ -134,6 +135,8 @@ type Registry struct {
 	govSource   func() []GovernorSample
 	guardSource func() []GuardSample
 	jwks        sync.Map // issuer -> *[2]atomic.Uint64 (ok, error)
+	cred        credCounters
+	credSource  func() []CredentialSample
 }
 
 // NewRegistry creates an empty registry.
@@ -279,6 +282,7 @@ func (r *Registry) Collect() []Family {
 		}},
 	}
 	fams = append(fams, r.collectGuards(routes)...)
+	fams = append(fams, r.collectAI(routes)...)
 	r.govMu.RLock()
 	src := r.govSource
 	r.govMu.RUnlock()
