@@ -97,6 +97,10 @@ spec:
                 required:
                 - maxInFlight
                 type: object
+                x-kubernetes-validations:
+                - message: queueTimeout must be > 0
+                  rule: '!has(self.queueTimeout) || duration(self.queueTimeout) >
+                    duration(''0s'')'
               llm:
                 description: LLM enforces model, token and effort policy.
                 properties:
@@ -111,7 +115,11 @@ spec:
                   allowedModels:
                     description: |-
                       AllowedModels restricts the JSON model field (exact, or a trailing *
-                      prefix wildcard such as claude-sonnet-*). Empty allows any model.
+                      prefix wildcard such as claude-sonnet-*). Unset or empty allows any
+                      model. In tenants[].llm an unset list inherits the base allow-list
+                      while an explicit empty list [] clears it for that tenant.
+                      No omitempty: an explicit [] must survive the JSON round trip into
+                      the shared internal spec (identical to standalone YAML).
                     items:
                       maxLength: 256
                       minLength: 1
@@ -242,7 +250,11 @@ spec:
                         allowedModels:
                           description: |-
                             AllowedModels restricts the JSON model field (exact, or a trailing *
-                            prefix wildcard such as claude-sonnet-*). Empty allows any model.
+                            prefix wildcard such as claude-sonnet-*). Unset or empty allows any
+                            model. In tenants[].llm an unset list inherits the base allow-list
+                            while an explicit empty list [] clears it for that tenant.
+                            No omitempty: an explicit [] must survive the JSON round trip into
+                            the shared internal spec (identical to standalone YAML).
                           items:
                             maxLength: 256
                             minLength: 1

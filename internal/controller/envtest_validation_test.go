@@ -274,7 +274,37 @@ func TestEnvtestCRDValidation(t *testing.T) {
 		{"aiguard bad queueTimeout", "queueTimeout", gp(func(s *v1alpha1.AIGuardPolicySpec) {
 			s.Concurrency = &v1alpha1.ConcurrencyGuardSpec{MaxInFlight: 1, QueueTimeout: "forever"}
 		})},
+		{"aiguard zero queueTimeout", "queueTimeout must be > 0", gp(func(s *v1alpha1.AIGuardPolicySpec) {
+			s.Concurrency = &v1alpha1.ConcurrencyGuardSpec{MaxInFlight: 1, QueueTimeout: "0s"}
+		})},
+		{"aiguard zero ms queueTimeout", "queueTimeout must be > 0", gp(func(s *v1alpha1.AIGuardPolicySpec) {
+			s.Concurrency = &v1alpha1.ConcurrencyGuardSpec{MaxInFlight: 1, QueueTimeout: "0ms"}
+		})},
 	}
+	// An explicit empty tenant allow-list ([] = "clear the base list")
+	// must survive admission and decoding; nil (unset) must stay nil.
+	rt := gp(func(s *v1alpha1.AIGuardPolicySpec) {
+		s.Concurrency = &v1alpha1.ConcurrencyGuardSpec{MaxInFlight: 1, QueueTimeout: "1ms"}
+		s.LLM = &v1alpha1.LLMGuardSpec{AllowedModels: []string{"gpt-*"}}
+		s.Tenants = []v1alpha1.TenantGuardOverride{
+			{Name: "open", LLM: &v1alpha1.LLMGuardSpec{AllowedModels: []string{}}},
+			{Name: "inherit", LLM: &v1alpha1.LLMGuardSpec{MaxOutputTokens: i32(10)}},
+		}
+	})
+	if err := c.Create(ctx, rt); err != nil {
+		t.Fatalf("tenant allow-list round trip: %v", err)
+	}
+	var got v1alpha1.AIGuardPolicy
+	if err := c.Get(ctx, client.ObjectKeyFromObject(rt), &got); err != nil {
+		t.Fatal(err)
+	}
+	if m := got.Spec.Tenants[0].LLM.AllowedModels; m == nil || len(m) != 0 {
+		t.Errorf("tenants[0].llm.allowedModels: [] decoded as %#v", m)
+	}
+	if m := got.Spec.Tenants[1].LLM.AllowedModels; m != nil {
+		t.Errorf("unset tenants[1].llm.allowedModels decoded as %#v", m)
+	}
+
 	for _, tc := range invalid {
 		err := c.Create(ctx, tc.obj)
 		switch {

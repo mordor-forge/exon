@@ -5,6 +5,7 @@ import (
 )
 
 // ConcurrencyGuardSpec bounds in-flight requests and the FIFO wait queue.
+// +kubebuilder:validation:XValidation:rule="!has(self.queueTimeout) || duration(self.queueTimeout) > duration('0s')",message="queueTimeout must be > 0"
 type ConcurrencyGuardSpec struct {
 	// MaxInFlight is the maximum number of concurrent requests forwarded
 	// upstream for the target.
@@ -34,12 +35,16 @@ type ConcurrencyGuardSpec struct {
 // effort caps on OpenAI- and Anthropic-compatible JSON requests.
 type LLMGuardSpec struct {
 	// AllowedModels restricts the JSON model field (exact, or a trailing *
-	// prefix wildcard such as claude-sonnet-*). Empty allows any model.
+	// prefix wildcard such as claude-sonnet-*). Unset or empty allows any
+	// model. In tenants[].llm an unset list inherits the base allow-list
+	// while an explicit empty list [] clears it for that tenant.
+	// No omitempty: an explicit [] must survive the JSON round trip into
+	// the shared internal spec (identical to standalone YAML).
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=256
 	// +optional
-	AllowedModels []string `json:"allowedModels,omitempty"`
+	AllowedModels []string `json:"allowedModels"`
 	// MaxOutputTokens caps max_tokens, max_completion_tokens and
 	// max_output_tokens.
 	// +kubebuilder:validation:Minimum=1
