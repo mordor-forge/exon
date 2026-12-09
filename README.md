@@ -284,7 +284,7 @@ every `--reload-interval`). See
 
 ```sh
 exonctl replay  --input testdata/golden_vectors.json --tol 1e-9   # exit 0 = parity
-exonctl bench   --seeds 24 --adversarial [--regimes R1,Adv3] [--format md|json] [--output f]
+exonctl bench   --seeds 24 --adversarial [--adv-seeds 12] [--regimes R1,Adv3] [--format md|json] [--output f]
 exonctl inspect --input trace.json [--at-event N] [--bins] [--format text|json]
 ```
 
