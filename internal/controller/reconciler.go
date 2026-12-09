@@ -102,13 +102,15 @@ func (r *GatewayReconciler) gather(ctx context.Context) (*Inputs, error) {
 		nss  corev1.NamespaceList
 		pols v1alpha1.ExonPolicyList
 		ebs  v1alpha1.ExternalBackendList
+		aps  v1alpha1.AuthPolicyList
+		gps  v1alpha1.AIGuardPolicyList
 	)
 	steps := []struct {
 		list client.ObjectList
 		opts []client.ListOption
 	}{
 		{&gcs, nil}, {&gws, opts}, {&hrs, opts}, {&svcs, opts}, {&eps, opts},
-		{&rgs, opts}, {&nss, nil}, {&pols, opts}, {&ebs, opts},
+		{&rgs, opts}, {&nss, nil}, {&pols, opts}, {&ebs, opts}, {&aps, opts}, {&gps, opts},
 	}
 	for _, s := range steps {
 		if err := r.Client.List(ctx, s.list, s.opts...); err != nil {
@@ -118,6 +120,7 @@ func (r *GatewayReconciler) gather(ctx context.Context) (*Inputs, error) {
 	in.GatewayClasses, in.Gateways, in.HTTPRoutes = gcs.Items, gws.Items, hrs.Items
 	in.Services, in.EndpointSlices, in.ReferenceGrants = svcs.Items, eps.Items, rgs.Items
 	in.Namespaces, in.Policies, in.ExternalBackends = nss.Items, pols.Items, ebs.Items
+	in.AuthPolicies, in.AIGuardPolicies = aps.Items, gps.Items
 	return in, nil
 }
 
@@ -275,6 +278,24 @@ func (r *GatewayReconciler) writeStatuses(ctx context.Context, in *Inputs, res *
 			errs = append(errs, r.patchStatus(ctx, upd, eb))
 		}
 	}
+	for i := range in.AuthPolicies {
+		p := &in.AuthPolicies[i]
+		desired := res.AuthPolicies[nn(p.Namespace, p.Name)]
+		upd := p.DeepCopy()
+		upd.Status.Conditions = mergeConditions(p.Status.Conditions, desired, p.Generation)
+		if !equality.Semantic.DeepEqual(p.Status, upd.Status) {
+			errs = append(errs, r.patchStatus(ctx, upd, p))
+		}
+	}
+	for i := range in.AIGuardPolicies {
+		p := &in.AIGuardPolicies[i]
+		desired := res.AIGuardPolicies[nn(p.Namespace, p.Name)]
+		upd := p.DeepCopy()
+		upd.Status.Conditions = mergeConditions(p.Status.Conditions, desired, p.Generation)
+		if !equality.Semantic.DeepEqual(p.Status, upd.Status) {
+			errs = append(errs, r.patchStatus(ctx, upd, p))
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -340,6 +361,8 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager, elected <-chan st
 		Watches(&gatewayv1.HTTPRoute{}, h, specOnly).
 		Watches(&v1alpha1.ExonPolicy{}, h, specOnly).
 		Watches(&v1alpha1.ExternalBackend{}, h, specOnly).
+		Watches(&v1alpha1.AuthPolicy{}, h, specOnly).
+		Watches(&v1alpha1.AIGuardPolicy{}, h, specOnly).
 		Watches(&gatewayv1beta1.ReferenceGrant{}, h).
 		Watches(&corev1.Service{}, h).
 		Watches(&discoveryv1.EndpointSlice{}, h).

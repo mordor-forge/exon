@@ -78,6 +78,34 @@ func TestEnvtestCRDValidation(t *testing.T) {
 		return b
 	}
 
+	gwGroup := "gateway.networking.k8s.io"
+	ap := func(mut func(*v1alpha1.AuthPolicySpec)) *v1alpha1.AuthPolicy {
+		n++
+		p := &v1alpha1.AuthPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: fmt.Sprintf("ap%d", n)},
+			Spec: v1alpha1.AuthPolicySpec{
+				TargetRefs: []v1alpha1.AuthPolicyTargetReference{{Group: gwGroup, Kind: "HTTPRoute", Name: "chat"}},
+				JWT: &v1alpha1.JWTAuthSpec{
+					Issuer:    "https://idp.example.internal/realms/exon",
+					Audiences: []string{"https://mcp.example.internal"},
+				},
+			},
+		}
+		mut(&p.Spec)
+		return p
+	}
+	trusted := &v1alpha1.TrustedHeadersAuthSpec{TrustedProxyCIDRs: []string{"10.0.0.0/8"}, UserHeader: "X-Forwarded-User"}
+	gp := func(mut func(*v1alpha1.AIGuardPolicySpec)) *v1alpha1.AIGuardPolicy {
+		n++
+		p := &v1alpha1.AIGuardPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: fmt.Sprintf("gp%d", n)},
+			Spec:       v1alpha1.AIGuardPolicySpec{TargetRefs: []v1alpha1.PolicyTargetReference{route}},
+		}
+		mut(&p.Spec)
+		return p
+	}
+	i32 := func(v int32) *int32 { return &v }
+
 	valid := []struct {
 		name string
 		obj  client.Object
@@ -105,6 +133,40 @@ func TestEnvtestCRDValidation(t *testing.T) {
 		})},
 		{"auth header", eb(func(s *v1alpha1.ExternalBackendSpec) {
 			s.AuthHeaders = []v1alpha1.AuthHeader{{Header: "Authorization", SecretKeyRef: v1alpha1.SecretKeySelector{Name: "llm", Key: "token"}}}
+		})},
+		{"authpolicy jwt defaults", ap(func(*v1alpha1.AuthPolicySpec) {})},
+		{"authpolicy full jwt on gateway", ap(func(s *v1alpha1.AuthPolicySpec) {
+			s.TargetRefs = []v1alpha1.AuthPolicyTargetReference{{Group: gwGroup, Kind: "Gateway", Name: "edge"}}
+			s.JWT.JWKSURL = "https://idp.example.internal/jwks"
+			s.JWT.AllowedAlgorithms = []string{"RS256", "ES256", "EdDSA"}
+			s.JWT.AllowedTypes = []string{"at+jwt"}
+			s.JWT.ClockSkew = "60s"
+			s.JWT.JWKSRefreshInterval = "30s"
+			s.JWT.JWKSMaxStale = "1h"
+			s.JWT.TLS = &v1alpha1.ExternalBackendTLS{CASecretRef: &v1alpha1.SecretKeySelector{Name: "idp-ca"}}
+			s.JWT.ProtectedResourceMetadata = &v1alpha1.ProtectedResourceMetadataSpec{
+				Resource: "https://mcp.example.internal", ScopesSupported: []string{"mcp:tools"},
+			}
+			s.Authorization = []v1alpha1.AuthRule{{Name: "tools", RequiredScopes: []string{"mcp:tools"}, Tenant: "team-a"}}
+			s.Tenant = &v1alpha1.TenantResolutionSpec{Source: "Claim", ClaimName: "org", AllowedMetricTenants: []string{"team-a"}}
+			s.ForwardIdentityHeaders = &v1alpha1.ForwardIdentityHeadersSpec{SubjectHeader: "X-Exon-Subject"}
+		})},
+		{"authpolicy route rule section", ap(func(s *v1alpha1.AuthPolicySpec) {
+			s.TargetRefs[0].SectionName = str("rule-a")
+		})},
+		{"authpolicy trusted headers", ap(func(s *v1alpha1.AuthPolicySpec) {
+			s.Mode, s.JWT, s.TrustedHeaders = "TrustedHeaders", nil, trusted
+		})},
+		{"authpolicy anyOf", ap(func(s *v1alpha1.AuthPolicySpec) { s.Mode, s.TrustedHeaders = "AnyOf", trusted })},
+		{"aiguard full", gp(func(s *v1alpha1.AIGuardPolicySpec) {
+			s.MaxRequestBodyBytes = i64(1 << 20)
+			s.Concurrency = &v1alpha1.ConcurrencyGuardSpec{MaxInFlight: 4, MaxQueueDepth: 16, QueueTimeout: "1500ms", RetryAfterSeconds: i32(2)}
+			s.LLM = &v1alpha1.LLMGuardSpec{AllowedModels: []string{"gpt-*"}, MaxOutputTokens: i32(4096), MaxReasoningEffort: "medium", Action: "Clamp"}
+			s.OnDemand = &v1alpha1.OnDemandBackendSpec{Enabled: true, RetryAfterSeconds: i32(30)}
+			s.Tenants = []v1alpha1.TenantGuardOverride{{Name: "team-a", MaxInFlight: i32(2)}, {Name: "team-b"}}
+		})},
+		{"aiguard external backend target", gp(func(s *v1alpha1.AIGuardPolicySpec) {
+			s.TargetRefs = []v1alpha1.PolicyTargetReference{{Group: "exon.mordor-forge.io", Kind: "ExternalBackend", Name: "llm"}}
 		})},
 	}
 	for _, tc := range valid {
@@ -167,6 +229,50 @@ func TestEnvtestCRDValidation(t *testing.T) {
 		})},
 		{"auth header without key", "secretKeyRef requires name and key", eb(func(s *v1alpha1.ExternalBackendSpec) {
 			s.AuthHeaders = []v1alpha1.AuthHeader{{Header: "Authorization", SecretKeyRef: v1alpha1.SecretKeySelector{Name: "llm"}}}
+		})},
+		{"authpolicy mode JWT without jwt", "mode JWT requires jwt", ap(func(s *v1alpha1.AuthPolicySpec) { s.JWT = nil })},
+		{"authpolicy trusted mode without trustedHeaders", "mode TrustedHeaders requires trustedHeaders", ap(func(s *v1alpha1.AuthPolicySpec) {
+			s.Mode = "TrustedHeaders"
+		})},
+		{"authpolicy allOf without trustedHeaders", "require both jwt and trustedHeaders", ap(func(s *v1alpha1.AuthPolicySpec) { s.Mode = "AllOf" })},
+		{"authpolicy clockSkew 120s", "clockSkew must be <= 60s", ap(func(s *v1alpha1.AuthPolicySpec) { s.JWT.ClockSkew = "120s" })},
+		{"authpolicy refresh below 30s", "jwksRefreshInterval must be >= 30s", ap(func(s *v1alpha1.AuthPolicySpec) { s.JWT.JWKSRefreshInterval = "10s" })},
+		{"authpolicy maxStale below 1m", "jwksMaxStale must be >= 1m", ap(func(s *v1alpha1.AuthPolicySpec) { s.JWT.JWKSMaxStale = "30s" })},
+		{"authpolicy alg HS256", "allowedAlgorithms", ap(func(s *v1alpha1.AuthPolicySpec) { s.JWT.AllowedAlgorithms = []string{"HS256"} })},
+		{"authpolicy alg none", "allowedAlgorithms", ap(func(s *v1alpha1.AuthPolicySpec) { s.JWT.AllowedAlgorithms = []string{"none"} })},
+		{"authpolicy empty audiences", "audiences", ap(func(s *v1alpha1.AuthPolicySpec) { s.JWT.Audiences = []string{} })},
+		{"authpolicy issuer not a URL", "issuer", ap(func(s *v1alpha1.AuthPolicySpec) { s.JWT.Issuer = "idp.example.internal" })},
+		{"authpolicy sectionName on gateway", "sectionName is only valid for HTTPRoute", ap(func(s *v1alpha1.AuthPolicySpec) {
+			s.TargetRefs = []v1alpha1.AuthPolicyTargetReference{{Group: gwGroup, Kind: "Gateway", Name: "edge", SectionName: str("https")}}
+		})},
+		{"authpolicy wrong group", "group must be gateway.networking.k8s.io", ap(func(s *v1alpha1.AuthPolicySpec) {
+			s.TargetRefs[0].Group = "example.internal"
+		})},
+		{"authpolicy service target", "kind", ap(func(s *v1alpha1.AuthPolicySpec) {
+			s.TargetRefs[0].Kind = "Service"
+		})},
+		{"authpolicy claim tenant without claimName", "source Claim requires claimName", ap(func(s *v1alpha1.AuthPolicySpec) {
+			s.Tenant = &v1alpha1.TenantResolutionSpec{Source: "Claim"}
+		})},
+		{"authpolicy bad identity header name", "subjectHeader", ap(func(s *v1alpha1.AuthPolicySpec) {
+			s.ForwardIdentityHeaders = &v1alpha1.ForwardIdentityHeadersSpec{SubjectHeader: "X-Bad: header"}
+		})},
+		{"aiguard maxInFlight 0", "maxInFlight", gp(func(s *v1alpha1.AIGuardPolicySpec) {
+			s.Concurrency = &v1alpha1.ConcurrencyGuardSpec{MaxInFlight: 0}
+		})},
+		{"aiguard bad reasoning effort", "maxReasoningEffort", gp(func(s *v1alpha1.AIGuardPolicySpec) {
+			s.LLM = &v1alpha1.LLMGuardSpec{MaxReasoningEffort: "extreme"}
+		})},
+		{"aiguard bad action", "action", gp(func(s *v1alpha1.AIGuardPolicySpec) { s.LLM = &v1alpha1.LLMGuardSpec{Action: "Drop"} })},
+		{"aiguard body cap above 1GiB", "maxRequestBodyBytes", gp(func(s *v1alpha1.AIGuardPolicySpec) { s.MaxRequestBodyBytes = i64(1<<30 + 1) })},
+		{"aiguard httproute without group", "group must match kind", gp(func(s *v1alpha1.AIGuardPolicySpec) {
+			s.TargetRefs = []v1alpha1.PolicyTargetReference{{Kind: "HTTPRoute", Name: "chat"}}
+		})},
+		{"aiguard duplicate tenants", "tenant names must be unique", gp(func(s *v1alpha1.AIGuardPolicySpec) {
+			s.Tenants = []v1alpha1.TenantGuardOverride{{Name: "team-a"}, {Name: "team-a"}}
+		})},
+		{"aiguard bad queueTimeout", "queueTimeout", gp(func(s *v1alpha1.AIGuardPolicySpec) {
+			s.Concurrency = &v1alpha1.ConcurrencyGuardSpec{MaxInFlight: 1, QueueTimeout: "forever"}
 		})},
 	}
 	for _, tc := range invalid {

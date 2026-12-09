@@ -74,6 +74,8 @@ type Inputs struct {
 	Namespaces       []corev1.Namespace
 	Policies         []v1alpha1.ExonPolicy
 	ExternalBackends []v1alpha1.ExternalBackend
+	AuthPolicies     []v1alpha1.AuthPolicy
+	AIGuardPolicies  []v1alpha1.AIGuardPolicy
 	// Secrets reads referenced Secrets (uncached in production so unrelated
 	// cluster Secrets are never held in memory).
 	Secrets client.Reader
@@ -94,8 +96,10 @@ type Result struct {
 	Routes           map[types.NamespacedName][]gatewayv1.RouteParentStatus
 	Policies         map[types.NamespacedName][]metav1.Condition
 	ExternalBackends map[types.NamespacedName][]metav1.Condition
-	// PolicyRules maps "<ns>/<name>" of each accepted policy to the rule
-	// keys it governs.
+	AuthPolicies     map[types.NamespacedName][]metav1.Condition
+	AIGuardPolicies  map[types.NamespacedName][]metav1.Condition
+	// PolicyRules maps "<ns>/<name>" of each accepted ExonPolicy to the
+	// rule keys it governs.
 	PolicyRules map[string][]string
 	// ReferencedSecrets are the Secrets whose changes must trigger a rebuild.
 	ReferencedSecrets map[types.NamespacedName]struct{}
@@ -112,6 +116,8 @@ type Translator struct {
 	lkgPools map[string]*router.BackendPool
 	lkgCerts map[string]router.TLSCert
 	lkgAuth  map[string]string // ExonPolicy MetricsAPI credentials
+	// lkgAuthCA keeps AuthPolicy JWKS CA bundles across Secret outages.
+	lkgAuthCA map[string][]byte
 }
 
 // NewTranslator returns a Translator for controllerName.
@@ -120,7 +126,8 @@ func NewTranslator(controllerName, className string, addresses []string) *Transl
 		controllerName = DefaultControllerName
 	}
 	return &Translator{ControllerName: controllerName, GatewayClassName: className, Addresses: addresses,
-		lkgPools: map[string]*router.BackendPool{}, lkgCerts: map[string]router.TLSCert{}, lkgAuth: map[string]string{}}
+		lkgPools: map[string]*router.BackendPool{}, lkgCerts: map[string]router.TLSCert{}, lkgAuth: map[string]string{},
+		lkgAuthCA: map[string][]byte{}}
 }
 
 func nn(ns, name string) types.NamespacedName { return types.NamespacedName{Namespace: ns, Name: name} }
@@ -164,6 +171,7 @@ type translation struct {
 	ourGateways []*gatewayv1.Gateway
 	secretErrs  map[types.NamespacedName]error
 	liveAuth    map[string]bool // lkgAuth keys referenced by this snapshot
+	gates       *gateSel
 }
 
 // Translate builds the snapshot and every desired status from in.
@@ -177,6 +185,9 @@ func (t *Translator) Translate(ctx context.Context, in *Inputs) *Result {
 	if t.lkgAuth == nil {
 		t.lkgAuth = map[string]string{}
 	}
+	if t.lkgAuthCA == nil {
+		t.lkgAuthCA = map[string][]byte{}
+	}
 	tr := &translation{
 		t: t, ctx: ctx, in: in,
 		res: &Result{
@@ -186,6 +197,8 @@ func (t *Translator) Translate(ctx context.Context, in *Inputs) *Result {
 			Routes:            map[types.NamespacedName][]gatewayv1.RouteParentStatus{},
 			Policies:          map[types.NamespacedName][]metav1.Condition{},
 			ExternalBackends:  map[types.NamespacedName][]metav1.Condition{},
+			AuthPolicies:      map[types.NamespacedName][]metav1.Condition{},
+			AIGuardPolicies:   map[types.NamespacedName][]metav1.Condition{},
 			PolicyRules:       map[string][]string{},
 			ReferencedSecrets: map[types.NamespacedName]struct{}{},
 		},
@@ -198,6 +211,7 @@ func (t *Translator) Translate(ctx context.Context, in *Inputs) *Result {
 		listeners:  map[types.NamespacedName][]*listenerState{},
 		secretErrs: map[types.NamespacedName]error{},
 		liveAuth:   map[string]bool{},
+		gates:      &gateSel{},
 	}
 	for i := range in.Namespaces {
 		tr.namespaces[in.Namespaces[i].Name] = &in.Namespaces[i]
@@ -222,8 +236,12 @@ func (t *Translator) Translate(ctx context.Context, in *Inputs) *Result {
 	tr.gateways(classes)
 	tr.externalBackends()
 	policies, owners, conflicted := tr.policies()
+	tr.authPolicies()
+	tr.guardPolicies()
 	tr.routes(policies, owners)
 	tr.policyStatus(policies, conflicted)
+	tr.authPolicyStatus()
+	tr.guardPolicyStatus()
 	tr.gatewayStatus()
 	return tr.res
 }
@@ -875,7 +893,7 @@ func (tr *translation) routes(policies []*policyState, owners map[router.TargetR
 		var refIssue *routeIssue
 		var rules []router.RouteRule
 		if accepted && unsupported == "" {
-			rules, refIssue = tr.routeRules(rt, hostSets, policies, owners, &order)
+			rules, refIssue = tr.routeRules(rt, hostSets, policies, owners, acceptedGateways(parents), &order)
 		}
 		statuses := make([]gatewayv1.RouteParentStatus, 0, len(parents))
 		for _, p := range parents {
@@ -1128,11 +1146,33 @@ func headerMod(f *gatewayv1.HTTPHeaderFilter) *router.HeaderModifier {
 	return m
 }
 
+// acceptedGateways returns the Gateways a route is accepted by, oldest
+// first (Gateway-level AuthPolicy selection).
+func acceptedGateways(parents []parentResult) []types.NamespacedName {
+	var out []types.NamespacedName
+	seen := map[types.NamespacedName]bool{}
+	var gws []*gatewayv1.Gateway
+	for _, p := range parents {
+		for _, ls := range p.listeners {
+			k := nn(ls.gw.Namespace, ls.gw.Name)
+			if p.accepted && !seen[k] {
+				seen[k] = true
+				gws = append(gws, ls.gw)
+			}
+		}
+	}
+	sort.Slice(gws, func(a, b int) bool { return olderThan(&gws[a].ObjectMeta, &gws[b].ObjectMeta) })
+	for _, gw := range gws {
+		out = append(out, nn(gw.Namespace, gw.Name))
+	}
+	return out
+}
+
 // routeRules converts rt's rules into IR rules. A rule attached through
 // listeners whose hostname sets differ by protocol yields one IR entry per
 // protocol; they share the rule key (and therefore one governor).
 func (tr *translation) routeRules(rt *gatewayv1.HTTPRoute, hostSets []protoHosts,
-	policies []*policyState, owners map[router.TargetRef]int, order *int) ([]router.RouteRule, *routeIssue) {
+	policies []*policyState, owners map[router.TargetRef]int, gws []types.NamespacedName, order *int) ([]router.RouteRule, *routeIssue) {
 	var issue *routeIssue
 	var out []router.RouteRule
 	for ri, r := range rt.Spec.Rules {
@@ -1211,6 +1251,7 @@ func (tr *translation) routeRules(rt *gatewayv1.HTTPRoute, hostSets []protoHosts
 			rr.Policy = ps.cfg
 			ps.rules = append(ps.rules, rr.Key)
 		}
+		tr.attachGates(&rr, rt.Namespace, rt.Name, section, targets, gws)
 		for _, hs := range hostSets {
 			e := rr
 			e.Protocols = hs.protos

@@ -152,3 +152,54 @@ func TestExamplesOverlayConsistency(t *testing.T) {
 		}
 	}
 }
+
+// TestRBACCoversCRDs keeps the ClusterRole in step with config/crd/bases:
+// every exon CRD must be watchable and its status patchable, or the
+// controller silently fails to reconcile a newly added kind in-cluster.
+func TestRBACCoversCRDs(t *testing.T) {
+	granted := map[string]map[string]bool{}
+	for _, role := range readDocs(t, "../../config/rbac/cluster_role.yaml") {
+		rules, _ := role["rules"].([]any)
+		for _, r := range rules {
+			rm, _ := r.(map[string]any)
+			groups, _ := rm["apiGroups"].([]any)
+			if len(groups) != 1 || groups[0] != v1alpha1.GroupVersion.Group {
+				continue
+			}
+			res, _ := rm["resources"].([]any)
+			verbs, _ := rm["verbs"].([]any)
+			for _, x := range res {
+				if granted[x.(string)] == nil {
+					granted[x.(string)] = map[string]bool{}
+				}
+				for _, v := range verbs {
+					granted[x.(string)][v.(string)] = true
+				}
+			}
+		}
+	}
+	crds, _ := filepath.Glob("../../config/crd/bases/*.yaml")
+	n := 0
+	for _, f := range crds {
+		for _, crd := range readDocs(t, f) {
+			if crd["kind"] != "CustomResourceDefinition" {
+				continue
+			}
+			n++
+			spec, _ := crd["spec"].(map[string]any)
+			names, _ := spec["names"].(map[string]any)
+			plural, _ := names["plural"].(string)
+			for _, v := range []string{"get", "list", "watch"} {
+				if !granted[plural][v] {
+					t.Errorf("ClusterRole lacks %s on %s", v, plural)
+				}
+			}
+			if !granted[plural+"/status"]["patch"] {
+				t.Errorf("ClusterRole lacks patch on %s/status", plural)
+			}
+		}
+	}
+	if n < 4 {
+		t.Fatalf("found %d CRDs, want >= 4", n)
+	}
+}
