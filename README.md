@@ -485,8 +485,10 @@ API server and never touches your current kube context. When running
     `RequestMirror`, `ExtensionRef`) and per-backend filters.
   - GRPCRoute, TLSRoute and TCPRoute are not watched.
   - Listener ports are informational. Traffic is served on the
-    `--http-addr` / `--https-addr` sockets, and a route attached to several
-    listeners matches the union of their hostnames.
+    `--http-addr` / `--https-addr` sockets. A route attached to several
+    listeners of the same protocol matches the union of their hostnames.
+    Hostnames are never mixed across protocols, so an HTTPS-only hostname
+    is not served over plaintext HTTP.
 - A rule whose backends have no ready endpoints returns `503`.
 - The `MetricsAPI` telemetry source uses the first sample of a scalar or
   instant-vector result, so write queries that aggregate to one series.

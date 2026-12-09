@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -255,6 +256,55 @@ func TestReconcilePolicyTelemetrySecretLKG(t *testing.T) {
 	}
 	h.reconcile()
 	requireCond(t, "metrics (recovered)", h.policyConds("ai", "metrics"), condResolvedRefs, metav1.ConditionTrue, reasonResolvedRefs)
+}
+
+// Item 13: a route attached to an HTTP and an HTTPS listener with different
+// hostnames must not serve the HTTPS-only hostname over plaintext HTTP (or
+// the HTTP-only one over TLS), while keeping one rule and one governor.
+func TestReconcileListenerHostnamesStayPerProtocol(t *testing.T) {
+	rt := httpRoute("ai", "web", "", t0, ruleSpec{backend: svcRef("", "llm", 80)})
+	rt.Spec.Hostnames = nil
+	h := newHarness(t, gatewayClass(), httpsGateway(""), tlsSecret(t, "infra", "edge-cert", "secure.example.internal"),
+		rt, service("ai", "llm"), endpointSlice("ai", "llm", "10.0.0.1"),
+		policy("ai", "governed", t0, routeTarget("web", "")))
+	h.reconcile()
+	c := h.table.Load()
+	for _, tc := range []struct {
+		host  string
+		proto router.Protocol
+		want  bool
+	}{
+		{"plain.example.internal", router.ProtoHTTP, true},
+		{"secure.example.internal", router.ProtoHTTPS, true},
+		{"secure.example.internal", router.ProtoHTTP, false},
+		{"plain.example.internal", router.ProtoHTTPS, false},
+	} {
+		got := c.Match(httptest.NewRequest("GET", "http://"+tc.host+"/", nil), tc.proto) != nil
+		if got != tc.want {
+			t.Errorf("host %s proto %v: matched=%v, want %v", tc.host, tc.proto, got, tc.want)
+		}
+	}
+	n := 0
+	for _, r := range c.Rules() {
+		if r.Key == "ai/web/0" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("rule compiled %d times, want 1 (shared governor)", n)
+	}
+	https := c.Match(httptest.NewRequest("GET", "http://secure.example.internal/", nil), router.ProtoHTTPS)
+	plain := c.Match(httptest.NewRequest("GET", "http://plain.example.internal/", nil), router.ProtoHTTP)
+	if https.Governor == nil || https.Governor != plain.Governor {
+		t.Fatal("per-protocol entries do not share the rule's governor")
+	}
+	var gw gatewayv1.Gateway
+	h.get(&gw, "infra", "edge")
+	for _, l := range gw.Status.Listeners {
+		if l.AttachedRoutes != 1 {
+			t.Errorf("listener %s attachedRoutes=%d, want 1", l.Name, l.AttachedRoutes)
+		}
+	}
 }
 
 type recordingReader struct {

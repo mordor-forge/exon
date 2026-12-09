@@ -93,7 +93,8 @@ func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, er
 	c := &CompiledRouter{exact: map[string][]*matchEntry{}, certs: map[string]*tls.Certificate{}}
 	var govs []pendingGov
 	checkedPools := map[string]bool{}
-	seen := map[string]bool{}
+	seen := map[string]Protocol{}
+	byKey := map[string]*CompiledRule{}
 	type sortable struct {
 		e        *matchEntry
 		order    int
@@ -106,10 +107,18 @@ func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, er
 		if rr.Key == "" {
 			return nil, fmt.Errorf("router: rule %d has empty key", ri)
 		}
-		if seen[rr.Key] {
+		// One rule key may appear once per protocol (the controller splits
+		// a rule whose HTTP and HTTPS hostnames differ). Such entries must
+		// be identical apart from Protocols and Hostnames; they compile to
+		// one CompiledRule (one picker, one governor).
+		keyProtos := rr.Protocols
+		if keyProtos == 0 {
+			keyProtos = ProtoAny
+		}
+		if seen[rr.Key]&keyProtos != 0 {
 			return nil, fmt.Errorf("router: duplicate rule key %q", rr.Key)
 		}
-		seen[rr.Key] = true
+		seen[rr.Key] |= keyProtos
 		for _, b := range rr.Backends {
 			pool, ok := ir.Backends[b.BackendID]
 			if !ok || pool == nil {
@@ -122,26 +131,32 @@ func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, er
 				}
 			}
 		}
-		cr := &CompiledRule{
-			Key: rr.Key, Namespace: rr.Namespace, Route: rr.Route, Rule: rr.Rule,
-			RequestHeaders: rr.RequestHeaders, ResponseHeaders: rr.ResponseHeaders,
-			URLRewrite: rr.URLRewrite, Picker: newPicker(rr.Backends, ir.Backends),
-		}
-		if rr.URLRewrite != nil && rr.URLRewrite.ReplaceFullPath != nil && rr.URLRewrite.ReplacePrefixMatch != nil {
-			return nil, fmt.Errorf("router: rule %q sets both replaceFullPath and replacePrefixMatch", rr.Key)
-		}
-		if rr.Policy != nil {
-			if reg == nil {
-				return nil, errors.New("router: policy requires a governor registry")
+		// A later entry for the same key (other protocol) only adds match
+		// entries for its own hostnames; the rule itself is compiled once.
+		cr := byKey[rr.Key]
+		if cr == nil {
+			cr = &CompiledRule{
+				Key: rr.Key, Namespace: rr.Namespace, Route: rr.Route, Rule: rr.Rule,
+				RequestHeaders: rr.RequestHeaders, ResponseHeaders: rr.ResponseHeaders,
+				URLRewrite: rr.URLRewrite, Picker: newPicker(rr.Backends, ir.Backends),
 			}
-			pol := *rr.Policy
-			if err := pol.Governor.Validate(); err != nil {
-				return nil, fmt.Errorf("router: rule %q governor: %w", rr.Key, err)
+			if rr.URLRewrite != nil && rr.URLRewrite.ReplaceFullPath != nil && rr.URLRewrite.ReplacePrefixMatch != nil {
+				return nil, fmt.Errorf("router: rule %q sets both replaceFullPath and replacePrefixMatch", rr.Key)
 			}
-			cr.Policy = &pol
-			govs = append(govs, pendingGov{cr, pol.Governor})
+			if rr.Policy != nil {
+				if reg == nil {
+					return nil, errors.New("router: policy requires a governor registry")
+				}
+				pol := *rr.Policy
+				if err := pol.Governor.Validate(); err != nil {
+					return nil, fmt.Errorf("router: rule %q governor: %w", rr.Key, err)
+				}
+				cr.Policy = &pol
+				govs = append(govs, pendingGov{cr, pol.Governor})
+			}
+			byKey[rr.Key] = cr
+			c.rules = append(c.rules, cr)
 		}
-		c.rules = append(c.rules, cr)
 
 		protos := rr.Protocols
 		if protos == 0 {

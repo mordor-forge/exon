@@ -839,7 +839,7 @@ func (tr *translation) routes(policies []*policyState, owners map[router.TargetR
 	sort.Slice(routes, func(a, b int) bool { return olderThan(&routes[a].ObjectMeta, &routes[b].ObjectMeta) })
 	order := 0
 	for _, rt := range routes {
-		parents, protos, hosts, anyHost := tr.attach(rt)
+		parents, hostSets := tr.attach(rt)
 		if len(parents) == 0 {
 			continue // not ours
 		}
@@ -853,7 +853,7 @@ func (tr *translation) routes(policies []*policyState, owners map[router.TargetR
 		var refIssue *routeIssue
 		var rules []router.RouteRule
 		if accepted && unsupported == "" {
-			rules, refIssue = tr.routeRules(rt, protos, hosts, anyHost, policies, owners, &order)
+			rules, refIssue = tr.routeRules(rt, hostSets, policies, owners, &order)
 		}
 		statuses := make([]gatewayv1.RouteParentStatus, 0, len(parents))
 		for _, p := range parents {
@@ -890,11 +890,22 @@ type parentResult struct {
 	msg      string
 }
 
+// protoHosts is the effective hostname set of a route on the listeners of
+// one or more protocols (anyHost when unrestricted).
+type protoHosts struct {
+	protos  router.Protocol
+	hosts   []string
+	anyHost bool
+}
+
 // attach evaluates every parentRef that names one of our Gateways. It
-// returns per-parent results, the union of attached listener protocols and
-// the union of effective hostnames (anyHost when unrestricted).
-func (tr *translation) attach(rt *gatewayv1.HTTPRoute) (parents []parentResult, protos router.Protocol, hosts []string, anyHost bool) {
-	hostSet := map[string]bool{}
+// returns per-parent results and the effective hostnames per listener
+// protocol. Hostnames are never mixed across protocols, so a hostname that
+// is only attached through an HTTPS listener is never served over plaintext
+// HTTP; HTTP and HTTPS share one entry when their hostname sets are equal.
+func (tr *translation) attach(rt *gatewayv1.HTTPRoute) (parents []parentResult, sets []protoHosts) {
+	hostSet := map[router.Protocol]map[string]bool{}
+	anyHost := map[router.Protocol]bool{}
 	for _, pr := range rt.Spec.ParentRefs {
 		if pr.Group != nil && string(*pr.Group) != router.GatewayGroup {
 			continue
@@ -930,12 +941,14 @@ func (tr *translation) attach(rt *gatewayv1.HTTPRoute) (parents []parentResult, 
 			}
 			res.accepted = true
 			ls.attached++
-			protos |= ls.proto
+			if hostSet[ls.proto] == nil {
+				hostSet[ls.proto] = map[string]bool{}
+			}
 			if hs == nil {
-				anyHost = true
+				anyHost[ls.proto] = true
 			}
 			for _, h := range hs {
-				hostSet[h] = true
+				hostSet[ls.proto][h] = true
 			}
 		}
 		if !res.accepted && matchedListener {
@@ -950,13 +963,37 @@ func (tr *translation) attach(rt *gatewayv1.HTTPRoute) (parents []parentResult, 
 		}
 		parents = append(parents, res)
 	}
-	if !anyHost {
-		for h := range hostSet {
-			hosts = append(hosts, h)
+	for _, p := range []router.Protocol{router.ProtoHTTP, router.ProtoHTTPS} {
+		set, ok := hostSet[p]
+		if !ok {
+			continue
 		}
-		sort.Strings(hosts)
+		ph := protoHosts{protos: p, anyHost: anyHost[p]}
+		if !ph.anyHost {
+			for h := range set {
+				ph.hosts = append(ph.hosts, h)
+			}
+			sort.Strings(ph.hosts)
+		}
+		if n := len(sets); n > 0 && sets[n-1].anyHost == ph.anyHost && equalHostLists(sets[n-1].hosts, ph.hosts) {
+			sets[n-1].protos |= p
+			continue
+		}
+		sets = append(sets, ph)
 	}
-	return parents, protos, hosts, anyHost
+	return parents, sets
+}
+
+func equalHostLists(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // hostCovers reports whether pattern (possibly "*.x") covers host.
@@ -1048,7 +1085,10 @@ func headerMod(f *gatewayv1.HTTPHeaderFilter) *router.HeaderModifier {
 	return m
 }
 
-func (tr *translation) routeRules(rt *gatewayv1.HTTPRoute, protos router.Protocol, hosts []string, anyHost bool,
+// routeRules converts rt's rules into IR rules. A rule attached through
+// listeners whose hostname sets differ by protocol yields one IR entry per
+// protocol; they share the rule key (and therefore one governor).
+func (tr *translation) routeRules(rt *gatewayv1.HTTPRoute, hostSets []protoHosts,
 	policies []*policyState, owners map[router.TargetRef]int, order *int) ([]router.RouteRule, *routeIssue) {
 	var issue *routeIssue
 	var out []router.RouteRule
@@ -1061,10 +1101,7 @@ func (tr *translation) routeRules(rt *gatewayv1.HTTPRoute, protos router.Protoco
 		rr := router.RouteRule{
 			Key:       rt.Namespace + "/" + rt.Name + "/" + ruleName,
 			Namespace: rt.Namespace, Route: rt.Name, Rule: ruleName,
-			Protocols: protos, Order: *order,
-		}
-		if !anyHost {
-			rr.Hostnames = hosts
+			Order: *order,
 		}
 		for _, m := range r.Matches {
 			rm := router.Match{}
@@ -1129,7 +1166,14 @@ func (tr *translation) routeRules(rt *gatewayv1.HTTPRoute, protos router.Protoco
 			rr.Policy = ps.cfg
 			ps.rules = append(ps.rules, rr.Key)
 		}
-		out = append(out, rr)
+		for _, hs := range hostSets {
+			e := rr
+			e.Protocols = hs.protos
+			if !hs.anyHost {
+				e.Hostnames = hs.hosts
+			}
+			out = append(out, e)
+		}
 	}
 	return out, issue
 }
