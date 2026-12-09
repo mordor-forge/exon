@@ -1,4 +1,5 @@
-# exon standalone example: two local replicas behind one governed route.
+# exon standalone example: two local replicas behind one governed route,
+# plus an OAuth 2.1-protected, LLM-guarded inference route.
 # Run two dummy upstreams (see README.md), then:
 #   go run ./cmd/exon standalone --config examples/standalone-local/routes.yaml
 listen:
@@ -27,6 +28,23 @@ routes:
         backends:
           - name: replicas
 
+  # OAuth 2.1 resource server + LLM guard + BPRG governor on one route.
+  # Requests need `Authorization: Bearer <JWT>` from the issuer below with
+  # audience https://llm.example.internal and scope llm:invoke; the token is
+  # stripped before the request reaches the upstream.
+  - name: llm
+    namespace: local
+    hostnames: ["llm.example.internal"]
+    authPolicy: oauth
+    aiGuardPolicy: llm-guard
+    rules:
+      - name: chat
+        matches:
+          - path: { type: PathPrefix, value: /v1 }
+        policy: governed
+        backends:
+          - name: inference
+
 backends:
   - name: replicas
     endpoints:
@@ -35,6 +53,55 @@ backends:
     transport:
       maxIdleConnsPerHost: 64
       dialTimeout: 2s
+
+  - name: inference
+    endpoints:
+      - url: http://127.0.0.1:9201
+
+authPolicies:
+  - name: oauth
+    # jwksCAFile: /etc/exon/idp-ca.pem   # PEM bundle for a private IdP CA
+    spec:
+      mode: JWT
+      jwt:
+        issuer: https://idp.example.internal/realms/exon
+        # jwksURL is optional; without it the issuer's OIDC discovery
+        # document supplies jwks_uri.
+        jwksURL: https://idp.example.internal/realms/exon/protocol/openid-connect/certs
+        audiences: ["https://llm.example.internal"]
+        allowedAlgorithms: ["RS256", "ES256", "EdDSA"]
+        clockSkew: 30s
+        protectedResourceMetadata:
+          scopesSupported: ["llm:invoke"]
+      authorization:
+        - name: invokers
+          requiredScopes: ["llm:invoke"]
+          tenant: default
+      tenant:
+        source: Claim
+        claimName: org
+        defaultTenant: default
+        allowedMetricTenants: ["team-a", "team-b"]
+      forwardIdentityHeaders:
+        subjectHeader: X-Exon-Subject
+        tenantHeader: X-Exon-Tenant
+
+aiGuardPolicies:
+  - name: llm-guard
+    spec:
+      maxRequestBodyBytes: 1048576
+      concurrency:
+        maxInFlight: 8
+        maxQueueDepth: 32
+        queueTimeout: 10s
+      llm:
+        allowedModels: ["local-*"]
+        maxOutputTokens: 4096
+        maxReasoningEffort: medium
+        action: Clamp
+      tenants:
+        - name: team-a
+          maxInFlight: 4
 
 policies:
   - name: governed

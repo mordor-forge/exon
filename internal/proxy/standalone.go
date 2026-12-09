@@ -19,6 +19,8 @@ import (
 
 	"sigs.k8s.io/yaml"
 
+	"github.com/mordor-forge/exon/internal/aiguard"
+	"github.com/mordor-forge/exon/internal/auth"
 	"github.com/mordor-forge/exon/internal/observability"
 	"github.com/mordor-forge/exon/internal/router"
 	"github.com/mordor-forge/exon/internal/telemetry"
@@ -32,6 +34,26 @@ type StandaloneConfig struct {
 	Routes   []StandaloneRoute   `json:"routes"`
 	Backends []StandaloneBackend `json:"backends"`
 	Policies []StandalonePolicy  `json:"policies,omitempty"`
+	// AuthPolicies and AIGuardPolicies are named AuthPolicy / AIGuardPolicy
+	// specs (identical fields to the CRDs, minus targetRefs) referenced by
+	// routes and rules.
+	AuthPolicies    []StandaloneAuthPolicy    `json:"authPolicies,omitempty"`
+	AIGuardPolicies []StandaloneAIGuardPolicy `json:"aiGuardPolicies,omitempty"`
+}
+
+// StandaloneAuthPolicy is a named AuthPolicy spec.
+type StandaloneAuthPolicy struct {
+	Name string          `json:"name"`
+	Spec auth.PolicySpec `json:"spec"`
+	// JWKSCAFile is a PEM CA bundle for OIDC discovery / JWKS fetches (the
+	// standalone counterpart of spec.jwt.tls.caSecretRef).
+	JWKSCAFile string `json:"jwksCAFile,omitempty"`
+}
+
+// StandaloneAIGuardPolicy is a named AIGuardPolicy spec.
+type StandaloneAIGuardPolicy struct {
+	Name string             `json:"name"`
+	Spec aiguard.PolicySpec `json:"spec"`
 }
 
 // ListenSpec configures listener addresses (CLI flags override).
@@ -55,15 +77,21 @@ type StandaloneRoute struct {
 	Namespace string           `json:"namespace,omitempty"`
 	Hostnames []string         `json:"hostnames,omitempty"`
 	Rules     []StandaloneRule `json:"rules"`
+	// AuthPolicy / AIGuardPolicy apply to every rule of the route unless a
+	// rule names its own (rule > route, like sectionName > HTTPRoute).
+	AuthPolicy    string `json:"authPolicy,omitempty"`
+	AIGuardPolicy string `json:"aiGuardPolicy,omitempty"`
 }
 
 // StandaloneRule corresponds to an HTTPRoute rule.
 type StandaloneRule struct {
-	Name     string           `json:"name,omitempty"`
-	Matches  []MatchSpec      `json:"matches,omitempty"`
-	Filters  *FilterSpec      `json:"filters,omitempty"`
-	Backends []BackendRefSpec `json:"backends"`
-	Policy   string           `json:"policy,omitempty"`
+	Name          string           `json:"name,omitempty"`
+	Matches       []MatchSpec      `json:"matches,omitempty"`
+	Filters       *FilterSpec      `json:"filters,omitempty"`
+	Backends      []BackendRefSpec `json:"backends"`
+	Policy        string           `json:"policy,omitempty"`
+	AuthPolicy    string           `json:"authPolicy,omitempty"`
+	AIGuardPolicy string           `json:"aiGuardPolicy,omitempty"`
 }
 
 // MatchSpec is an HTTPRoute match.
@@ -312,6 +340,45 @@ func (c *StandaloneConfig) ToIR(baseDir string) (*router.SnapshotIR, error) {
 		}
 		policies[p.Name] = &pc
 	}
+	authPols := map[string]*auth.Config{}
+	for _, p := range c.AuthPolicies {
+		if p.Name == "" {
+			return nil, errors.New("authPolicy with empty name")
+		}
+		if _, dup := authPols[p.Name]; dup {
+			return nil, fmt.Errorf("duplicate authPolicy %q", p.Name)
+		}
+		var opts auth.BuildOptions
+		if j := p.Spec.JWT; j != nil && j.TLS != nil && j.TLS.CASecretRef != nil {
+			return nil, fmt.Errorf("authPolicy %q: jwt.tls.caSecretRef is not available in standalone mode; use jwksCAFile", p.Name)
+		}
+		if p.JWKSCAFile != "" {
+			ca, err := os.ReadFile(resolvePath(baseDir, p.JWKSCAFile))
+			if err != nil {
+				return nil, fmt.Errorf("authPolicy %q: jwksCAFile: %w", p.Name, err)
+			}
+			opts.CAPEM = ca
+		}
+		cfg, err := p.Spec.Build("standalone/"+p.Name, opts)
+		if err != nil {
+			return nil, fmt.Errorf("authPolicy %q: %w", p.Name, err)
+		}
+		authPols[p.Name] = cfg
+	}
+	guardPols := map[string]*aiguard.Config{}
+	for _, p := range c.AIGuardPolicies {
+		if p.Name == "" {
+			return nil, errors.New("aiGuardPolicy with empty name")
+		}
+		if _, dup := guardPols[p.Name]; dup {
+			return nil, fmt.Errorf("duplicate aiGuardPolicy %q", p.Name)
+		}
+		cfg, err := p.Spec.Build("standalone/" + p.Name)
+		if err != nil {
+			return nil, fmt.Errorf("aiGuardPolicy %q: %w", p.Name, err)
+		}
+		guardPols[p.Name] = cfg
+	}
 	order := 0
 	for _, rt := range c.Routes {
 		ns := rt.Namespace
@@ -379,10 +446,33 @@ func (c *StandaloneConfig) ToIR(baseDir string) (*router.SnapshotIR, error) {
 				}
 				rr.Policy = pc
 			}
+			if name := firstNonEmpty(rl.AuthPolicy, rt.AuthPolicy); name != "" {
+				ac, ok := authPols[name]
+				if !ok {
+					return nil, fmt.Errorf("rule %s: unknown authPolicy %q", rr.Key, name)
+				}
+				rr.Auth = ac
+			}
+			if name := firstNonEmpty(rl.AIGuardPolicy, rt.AIGuardPolicy); name != "" {
+				gc, ok := guardPols[name]
+				if !ok {
+					return nil, fmt.Errorf("rule %s: unknown aiGuardPolicy %q", rr.Key, name)
+				}
+				rr.Guard = gc
+			}
 			ir.Rules = append(ir.Rules, rr)
 		}
 	}
 	return ir, nil
+}
+
+func firstNonEmpty(vs ...string) string {
+	for _, v := range vs {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // TelemetryConfigs extracts MetricsAPI poller configs from a router.
@@ -423,6 +513,39 @@ func GovernorSource(t *router.Table) func() []observability.GovernorSample {
 		}
 		return out
 	}
+}
+
+// GuardSource lists the live AIGuardPolicy limiters of the table's current
+// snapshot for the exon_aiguard_inflight / exon_aiguard_queue_depth gauges.
+func GuardSource(t *router.Table) func() []observability.GuardSample {
+	return func() []observability.GuardSample {
+		var out []observability.GuardSample
+		for _, r := range t.Load().Rules() {
+			if r.Guard == nil {
+				continue
+			}
+			out = append(out, observability.GuardSample{
+				Labels:   observability.RouteLabels{Namespace: r.Namespace, Route: r.Route, Rule: r.Rule},
+				InFlight: r.Guard.InFlight(), QueueDepth: r.Guard.QueueDepth(),
+			})
+		}
+		return out
+	}
+}
+
+// IssuerSet returns the JWT issuers configured in c (exon_jwks_refresh_total
+// series of other issuers are dropped on reload).
+func IssuerSet(c *router.CompiledRouter) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, r := range c.Rules() {
+		if r.Auth == nil {
+			continue
+		}
+		if j := r.Auth.Config().JWT; j != nil {
+			out[j.Issuer] = struct{}{}
+		}
+	}
+	return out
 }
 
 // Reloader loads the standalone file into a router.Table, on demand, on

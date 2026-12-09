@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mordor-forge/exon/internal/aiguard"
+	"github.com/mordor-forge/exon/internal/auth"
 	"github.com/mordor-forge/exon/internal/observability"
 	"github.com/mordor-forge/exon/internal/proxy"
 	"github.com/mordor-forge/exon/internal/router"
@@ -66,9 +68,11 @@ func New(ctx context.Context, opts Options) *Runtime {
 		log = slog.Default()
 	}
 	reg := bprg.NewPartitionedRegistry(opts.MaxRoutes)
-	table := router.NewTable(reg)
 	metrics := observability.NewRegistry()
+	authReg := auth.NewRegistry(auth.RegistryOptions{OnRefresh: metrics.JWKSRefresh, Logger: log})
+	table := router.NewTableWith(router.Registries{Governors: reg, Auth: authReg, Guard: aiguard.NewRegistry()})
 	metrics.SetGovernorSource(proxy.GovernorSource(table))
+	metrics.SetGuardSource(proxy.GuardSource(table))
 	transports := proxy.NewHTTPTransportFactory()
 	h := proxy.NewHandler(table, transports, metrics)
 	h.Logger = log
@@ -94,6 +98,7 @@ func (rt *Runtime) Apply(ir *router.SnapshotIR) (*router.CompiledRouter, error) 
 		rt.Telemetry.Sync(proxy.TelemetryConfigs(c))
 		rt.Transports.Prune(c)
 		rt.Metrics.Retain(proxy.RouteLabelSet(c))
+		rt.Metrics.RetainIssuers(proxy.IssuerSet(c))
 	}
 	return c, err
 }
@@ -169,6 +174,10 @@ func (rt *Runtime) Run(ctx context.Context) error {
 	}
 	var wg sync.WaitGroup
 	expCtx, cancelExp := context.WithCancel(context.Background())
+	// Background JWKS refresh (stale-while-revalidate keeps serving cached
+	// keys; this just keeps them fresh on idle routes).
+	wg.Add(1)
+	go func() { defer wg.Done(); rt.Table.AuthRegistry().Run(expCtx) }()
 	if rt.Exporter.Enabled() {
 		wg.Add(1)
 		go func() { defer wg.Done(); rt.Exporter.Run(expCtx) }()

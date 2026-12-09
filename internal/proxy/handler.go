@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mordor-forge/exon/internal/aiguard"
 	"github.com/mordor-forge/exon/internal/observability"
 	"github.com/mordor-forge/exon/internal/router"
 	"github.com/mordor-forge/exon/internal/telemetry"
@@ -130,8 +131,11 @@ type requestState struct {
 	parentSpan  [8]byte
 	reqSpan     [8]byte
 	tracing     bool
-	truncated   bool // upstream body broke after the response was committed
-	dialTimeout bool // the last transport error was a dial timeout
+	truncated   bool         // upstream body broke after the response was committed
+	dialTimeout bool         // the last transport error was a dial timeout
+	tenant      string       // canonical tenant resolved by AuthPolicy ("default" without one)
+	metricTnt   string       // bounded tenant metric label
+	bodyWatch   *watchedBody // streamed body on guarded rules (nil otherwise)
 }
 
 type attemptResult uint8
@@ -160,6 +164,15 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 	clk := h.clock()
 	start := clk.Now()
 	rt := h.Table.Load()
+	// RFC 9728 metadata is served by exon itself, unauthenticated, before
+	// route matching: it is never forwarded upstream.
+	if mr := rt.MatchMetadata(r, proto); mr != nil {
+		if h.Metrics != nil {
+			h.Metrics.Route(mr.Namespace, mr.Route, mr.Rule).AuthDecision(observability.AuthMetadata, "metadata")
+		}
+		mr.Auth.ServeMetadata(w, r)
+		return
+	}
 	rule, matched := rt.MatchPath(r, proto)
 	if rule == nil {
 		if h.Metrics != nil {
@@ -199,11 +212,25 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 				Name: "exon " + rule.Key, Kind: observability.SpanKindServer, Start: start, End: clk.Now(),
 				Attrs: []observability.Label{{Name: "exon.route", Value: rule.Key},
 					{Name: "exon.attempts", Value: strconv.Itoa(st.attempts)},
-					{Name: "exon.outcome", Value: [...]string{"ok", "err", "abort", "unavailable"}[outcome]}},
+					{Name: "exon.outcome", Value: outcome.String()}},
 				Error: outcome != observability.ReqOk,
 			})
 		}
 	}()
+
+	// AuthPolicy, then AIGuardPolicy (SPEC_V02 §2): both run before any
+	// backend is considered, so unauthenticated or out-of-policy requests
+	// never learn anything about the upstream.
+	if rule.Auth != nil || rule.Guard != nil {
+		gr, release, ok := h.admit(w, st, r)
+		if !ok {
+			outcome = observability.ReqDenied
+			return
+		}
+		defer release()
+		r = gr
+		st.r = gr
+	}
 
 	// Gateway API: requests apportioned to an invalid backendRef get a 500;
 	// a valid backend without ready endpoints gets a 503 below.
@@ -233,10 +260,10 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 	if st.hasBody {
 		switch {
 		case !eligible:
-			st.stream = r.Body
+			st.stream = h.watchBody(st, r.Body)
 		case r.ContentLength > pol.Idempotency.MaxRetryBodyBytes:
 			eligible, st.observe = false, false
-			st.stream = r.Body
+			st.stream = h.watchBody(st, r.Body)
 		default:
 			limit := pol.Idempotency.MaxRetryBodyBytes
 			buf, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
@@ -244,6 +271,11 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 				outcome = observability.ReqAbort
 				if r.Context().Err() == nil {
 					outcome = observability.ReqErr
+					if aiguard.BodyTooLarge(err) {
+						outcome = observability.ReqDenied
+						h.guardBodyTooLarge(w, st)
+						return
+					}
 					http.Error(w, "error reading request body", http.StatusBadRequest)
 				}
 				return
@@ -251,7 +283,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 			if int64(len(buf)) > limit {
 				// Too large to replay: stitch and run exactly once, unreset.
 				eligible, st.observe = false, false
-				st.stream = io.MultiReader(bytes.NewReader(buf), r.Body)
+				st.stream = h.watchBody(st, io.MultiReader(bytes.NewReader(buf), r.Body))
 			} else {
 				st.body = buf
 			}
@@ -317,6 +349,10 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 				ex.Add(ep.Index)
 				continue
 			}
+			if h.coldBackend(w, st) {
+				outcome = observability.ReqUnavailable
+				return
+			}
 			outcome = observability.ReqErr
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 			return
@@ -325,6 +361,11 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 			http.Error(w, "upstream misconfigured", http.StatusBadGateway)
 			return
 		default:
+			if st.bodyWatch != nil && aiguard.BodyTooLarge(st.bodyWatch.Err()) {
+				outcome = observability.ReqDenied
+				h.guardBodyTooLarge(w, st)
+				return
+			}
 			outcome = observability.ReqErr
 			http.Error(w, "upstream error", http.StatusBadGateway)
 			return
