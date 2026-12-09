@@ -25,8 +25,8 @@ histogram_quantile(0.99, sum by (le, route) (rate(exon_gateway_request_duration_
 ## Operational notes (VictoriaMetrics & Cilium)
 
 - **VictoriaMetrics `MetricsAPI` lag:** VictoriaMetrics defaults to
-  `-search.latencyOffset=30s` on `/api/v1/query`. Pass `?latency_offset=0s`
-  (or `?latency_offset=0s&nocache=1`) in `ExonPolicy.spec.cancellation.telemetry.queryURL`
+  `-search.latencyOffset=30s` on `/api/v1/query`. Pass `?latency_offset=1ms`
+  (or `?latency_offset=1ms&nocache=1`; VM requires `>= 1ms`) in `ExonPolicy.spec.cancellation.telemetry.queryURL`
   when faster overload reaction is needed, and set `rhoIsEffective: true` for
   live observed utilization metrics.
 - **CNI NetworkPolicies (Cilium):** Cilium evaluates L4 egress policies

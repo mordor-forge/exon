@@ -68,7 +68,7 @@ func TestConfigFormattingRedactsSecrets(t *testing.T) {
 }
 
 // Base path prefixes (e.g. VictoriaMetrics cluster /select/0/prometheus) and
-// extra query parameters (e.g. latency_offset=0s, nocache=1) must be preserved
+// extra query parameters (e.g. latency_offset=1ms, nocache=1) must be preserved
 // when appending /api/v1/query.
 func TestPollerPreservesBasePathAndQueryParams(t *testing.T) {
 	var gotPath, gotQuery, gotOffset, gotNoCache string
@@ -82,7 +82,7 @@ func TestPollerPreservesBasePathAndQueryParams(t *testing.T) {
 	defer srv.Close()
 
 	p := NewMetricsAPIPoller(Config{
-		QueryURL:     srv.URL + "/select/0/prometheus/?latency_offset=0s&nocache=1",
+		QueryURL:     srv.URL + "/select/0/prometheus/?latency_offset=1ms&nocache=1",
 		Query:        "avg(gpu_util)",
 		PollInterval: time.Second,
 	})
@@ -92,7 +92,7 @@ func TestPollerPreservesBasePathAndQueryParams(t *testing.T) {
 	if gotPath != "/select/0/prometheus/api/v1/query" {
 		t.Fatalf("path = %q, want /select/0/prometheus/api/v1/query", gotPath)
 	}
-	if gotQuery != "avg(gpu_util)" || gotOffset != "0s" || gotNoCache != "1" {
+	if gotQuery != "avg(gpu_util)" || gotOffset != "1ms" || gotNoCache != "1" {
 		t.Fatalf("params = (query=%q, latency_offset=%q, nocache=%q)", gotQuery, gotOffset, gotNoCache)
 	}
 	rho, ok := p.Utilization()

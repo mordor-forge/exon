@@ -237,7 +237,8 @@ Operational notes for `MetricsAPI`:
   predict a much lower effective utilization than what is actually observed.
 - **VictoriaMetrics instant-query lag:** VictoriaMetrics applies a default
   `-search.latencyOffset=30s` to `/api/v1/query`. Pass extra query parameters
-  on `queryURL` (for example `http://vmsingle.monitoring.svc:8428?latency_offset=0s&nocache=1`)
+  on `queryURL` (for example `http://vmsingle.monitoring.svc:8428?latency_offset=1ms&nocache=1`;
+  VictoriaMetrics requires `latency_offset >= 1ms`)
   when sub-30s overload reaction is needed; exon preserves both base path
   prefixes (such as `/select/0/prometheus`) and query parameters on `queryURL`.
 
@@ -686,3 +687,7 @@ API server and never touches your current kube context. When running
 | `cmd/exon`, `cmd/exonctl` | binaries |
 | `config/` | CRDs, RBAC and the vendor-neutral deploy |
 | `examples/` | `standalone-local`, `observability`, `k3s-tailscale-mcp-llm` |
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

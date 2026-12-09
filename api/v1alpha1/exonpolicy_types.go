@@ -101,7 +101,7 @@ type TelemetrySpec struct {
 	// QueryURL is the /api/v1/query base URL (VictoriaMetrics, Prometheus,
 	// Mimir, Thanos, Cortex). Base path prefixes (such as VictoriaMetrics
 	// Cluster /select/0/prometheus) and extra query parameters (such as
-	// ?latency_offset=0s&nocache=1) are preserved.
+	// ?latency_offset=1ms&nocache=1) are preserved.
 	// +kubebuilder:validation:MaxLength=2048
 	// +kubebuilder:validation:Pattern=`^(https?://\S+)?$`
 	// +optional
