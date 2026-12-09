@@ -378,7 +378,9 @@ func (h *Handler) forward(w http.ResponseWriter, st *requestState) observability
 			}
 		}
 		limit := retryLimit
-		if cl := rule.CredBufferLimit; cl > limit && r.ContentLength <= cl {
+		// CredBufferLimit 0 means "no credential failover buffer": never
+		// let it turn a streamed body into a (blocking) 0-byte buffer.
+		if cl := rule.CredBufferLimit; cl > 0 && cl > limit && r.ContentLength <= cl {
 			limit = cl
 		}
 		if limit < 0 {
