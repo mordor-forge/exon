@@ -5,6 +5,7 @@ package controller
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -585,9 +586,14 @@ func (tr *translation) buildExternal(eb *v1alpha1.ExternalBackend, id string) (p
 				key = "ca.crt"
 			}
 			ca, err := tr.secretValue(eb.Namespace, ref.Name, key)
-			if err != nil {
+			switch {
+			case err != nil:
 				refErr = err
-			} else {
+			case !x509.NewCertPool().AppendCertsFromPEM(ca):
+				// A bad CA must not reach the compiler: it would fail the
+				// whole snapshot instead of just this backend.
+				refErr = fmt.Errorf("tls.caSecretRef: secret %s/%s key %q holds no valid PEM certificate", eb.Namespace, ref.Name, key)
+			default:
 				pool.Transport.CAPEM = ca
 			}
 		}

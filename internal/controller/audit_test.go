@@ -16,6 +16,7 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
+	"github.com/mordor-forge/exon/api/v1alpha1"
 	"github.com/mordor-forge/exon/internal/router"
 )
 
@@ -144,6 +145,41 @@ func TestReconcileCertReferenceGrantRevocationFailsClosed(t *testing.T) {
 	}
 	h.reconcile()
 	requireCond(t, "https listener (re-granted)", listenerConds(h, "https"), condResolvedRefs, metav1.ConditionTrue, reasonResolvedRefs)
+}
+
+// Item 8: a CA Secret that holds no valid PEM certificate marks the
+// ExternalBackend ResolvedRefs=False and keeps the last-known-good pool.
+func TestReconcileExternalBackendInvalidCAKeepsLKG(t *testing.T) {
+	caPEM, _ := selfSigned(t, "ca.example.internal")
+	ca := &corev1.Secret{ObjectMeta: meta0("ai", "upstream-ca", t0), Data: map[string][]byte{"ca.crt": caPEM}}
+	eb := &v1alpha1.ExternalBackend{
+		ObjectMeta: meta0("ai", "inference", t0),
+		Spec: v1alpha1.ExternalBackendSpec{
+			Endpoints: []v1alpha1.ExternalEndpoint{{URL: "https://gpu-node-1.example.internal:8000"}},
+			TLS:       &v1alpha1.ExternalBackendTLS{CASecretRef: &v1alpha1.SecretKeySelector{Name: "upstream-ca", Key: "ca.crt"}},
+		},
+	}
+	h := newHarness(t, gatewayClass(), gateway(),
+		httpRoute("ai", "ext", "ext.example.internal", t0, ruleSpec{backend: extRef("inference")}), ca, eb)
+	h.reconcile()
+	var got v1alpha1.ExternalBackend
+	h.get(&got, "ai", "inference")
+	requireCond(t, "valid CA", got.Status.Conditions, condResolvedRefs, metav1.ConditionTrue, reasonResolvedRefs)
+	if eps := h.rule("ai/ext/0").Picker.Endpoints(); len(eps) != 1 || string(eps[0].Pool.Transport.CAPEM) != string(caPEM) {
+		t.Fatal("CA not compiled into the pool")
+	}
+
+	h.get(ca, "ai", "upstream-ca")
+	ca.Data["ca.crt"] = []byte("-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n")
+	if err := h.c.Update(h.ctx, ca); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	h.get(&got, "ai", "inference")
+	requireCond(t, "invalid CA", got.Status.Conditions, condResolvedRefs, metav1.ConditionFalse, reasonInvalidSecretRef)
+	if eps := h.rule("ai/ext/0").Picker.Endpoints(); len(eps) != 1 || string(eps[0].Pool.Transport.CAPEM) != string(caPEM) {
+		t.Fatal("last-known-good pool with the valid CA not preserved")
+	}
 }
 
 // Item 4 (contrast): a transient Secret disappearance in the same namespace
