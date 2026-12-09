@@ -133,6 +133,9 @@ func (r *PartitionedRegistry) Retain(keep map[string]struct{}) int {
 	return evicted
 }
 
+// MaxKeys returns the cardinality bound (<= 0: unbounded).
+func (r *PartitionedRegistry) MaxKeys() int { return r.maxKeys }
+
 // Len returns the number of registered handles.
 func (r *PartitionedRegistry) Len() int {
 	r.tmu.Lock()

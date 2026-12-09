@@ -3,9 +3,25 @@ package proxy
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// A CA file without any PEM certificate is rejected at load time instead of
+// surfacing as a per-request transport error on the hot path.
+func TestStandaloneRejectsInvalidCAFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), []byte("not a certificate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := standaloneFromJSON(t, `{"routes":[],"backends":[{"name":"b","endpoints":[{"url":"https://example.internal"}],
+		"tls":{"caFile":"ca.pem"}}]}`)
+	if _, err := c.ToIR(dir); err == nil || !strings.Contains(err.Error(), "no valid PEM") {
+		t.Fatalf("ToIR err = %v, want invalid CA error", err)
+	}
+}
 
 func standaloneFromJSON(t *testing.T, s string) *StandaloneConfig {
 	t.Helper()

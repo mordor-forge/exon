@@ -2,6 +2,7 @@ package router
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/textproto"
@@ -80,11 +81,18 @@ func (c *CompiledRouter) Certificate(serverName string) (*tls.Certificate, error
 // Compile validates ir and builds an immutable router. Governor handles are
 // obtained from reg so existing learned state is preserved for unchanged
 // (key, config) pairs. reg may be nil only if no rule has a policy.
+//
+// Compile is transactional with respect to reg: every rule, backend, CA
+// bundle, rewrite, path, governor config, TLS certificate and the registry
+// capacity are validated first, and reg is only touched once nothing can
+// fail. A rejected snapshot therefore never replaces or adds handles.
 func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, error) {
 	if ir == nil {
 		return nil, errors.New("router: nil snapshot")
 	}
 	c := &CompiledRouter{exact: map[string][]*matchEntry{}, certs: map[string]*tls.Certificate{}}
+	var govs []pendingGov
+	checkedPools := map[string]bool{}
 	seen := map[string]bool{}
 	type sortable struct {
 		e        *matchEntry
@@ -103,8 +111,15 @@ func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, er
 		}
 		seen[rr.Key] = true
 		for _, b := range rr.Backends {
-			if _, ok := ir.Backends[b.BackendID]; !ok {
+			pool, ok := ir.Backends[b.BackendID]
+			if !ok || pool == nil {
 				return nil, fmt.Errorf("router: rule %q references unknown backend %q", rr.Key, b.BackendID)
+			}
+			if !checkedPools[b.BackendID] {
+				checkedPools[b.BackendID] = true
+				if ca := pool.Transport.CAPEM; len(ca) > 0 && !x509.NewCertPool().AppendCertsFromPEM(ca) {
+					return nil, fmt.Errorf("router: backend %q: CA bundle contains no valid PEM certificate", b.BackendID)
+				}
 			}
 		}
 		cr := &CompiledRule{
@@ -120,11 +135,11 @@ func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, er
 				return nil, errors.New("router: policy requires a governor registry")
 			}
 			pol := *rr.Policy
-			h, err := reg.GetOrCreate(rr.Key, pol.Governor)
-			if err != nil {
+			if err := pol.Governor.Validate(); err != nil {
 				return nil, fmt.Errorf("router: rule %q governor: %w", rr.Key, err)
 			}
-			cr.Policy, cr.Governor = &pol, h
+			cr.Policy = &pol
+			govs = append(govs, pendingGov{cr, pol.Governor})
 		}
 		c.rules = append(c.rules, cr)
 
@@ -235,7 +250,52 @@ func Compile(ir *SnapshotIR, reg *bprg.PartitionedRegistry) (*CompiledRouter, er
 	if c.defCert == nil {
 		c.defCert = implicitDef
 	}
+	if err := acquireGovernors(reg, govs); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+// pendingGov is a validated governor binding not yet taken from the registry.
+type pendingGov struct {
+	cr  *CompiledRule
+	cfg bprg.Config
+}
+
+// acquireGovernors is the only step of Compile that mutates reg; it runs
+// after all validation. Capacity is checked up front: if the snapshot fits
+// but the registry still holds keys of the outgoing snapshot, those are
+// evicted first (the post-swap Retain would drop them anyway, and the live
+// router keeps its own handle references until the swap).
+func acquireGovernors(reg *bprg.PartitionedRegistry, govs []pendingGov) error {
+	if len(govs) == 0 {
+		return nil
+	}
+	want := make(map[string]struct{}, len(govs))
+	added := 0
+	for _, g := range govs {
+		want[g.cr.Key] = struct{}{}
+		if _, ok := reg.Get(g.cr.Key); !ok {
+			added++
+		}
+	}
+	if limit := reg.MaxKeys(); limit > 0 {
+		if len(want) > limit {
+			return fmt.Errorf("router: %d policy-governed rules exceed the registry limit of %d: %w",
+				len(want), limit, bprg.ErrRegistryFull)
+		}
+		if reg.Len()+added > limit {
+			reg.Retain(want)
+		}
+	}
+	for _, g := range govs {
+		h, err := reg.GetOrCreate(g.cr.Key, g.cfg)
+		if err != nil { // not expected after validation
+			return fmt.Errorf("router: rule %q governor: %w", g.cr.Key, err)
+		}
+		g.cr.Governor = h
+	}
+	return nil
 }
 
 // GovernorKeys returns the keys of every rule holding a governor.

@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -269,6 +270,9 @@ func (c *StandaloneConfig) ToIR(baseDir string) (*router.SnapshotIR, error) {
 				ca, err := os.ReadFile(resolvePath(baseDir, b.TLS.CAFile))
 				if err != nil {
 					return nil, fmt.Errorf("backend %q: ca: %w", b.Name, err)
+				}
+				if !x509.NewCertPool().AppendCertsFromPEM(ca) {
+					return nil, fmt.Errorf("backend %q: caFile %s contains no valid PEM certificate", b.Name, b.TLS.CAFile)
 				}
 				pool.Transport.CAPEM = ca
 			}
