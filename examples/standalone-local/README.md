@@ -46,3 +46,23 @@ curl -s -H 'Host: llm.example.internal' \
   localhost:8080/.well-known/oauth-protected-resource/v1                     # RFC 9728 metadata
 curl -s localhost:9090/metrics | grep -E 'exon_(auth|aiguard|jwks)_'
 ```
+
+## Model routing + credential pool (`models` route)
+
+The `models` route on `Host: models.example.internal` is one
+OpenAI-compatible endpoint for several providers (the standalone twin of a
+`ModelRouterPolicy`). The request's `model` picks the target: `local/*`
+goes to the local inference server with the prefix stripped, `cloud/*` to
+a hosted provider whose `credentialPool` holds two API keys. A key that
+answers `429` cools down for its `Retry-After` and the request moves to the
+next key; when both cool down the client gets `429 credentials_exhausted`.
+Unknown models get `404 model_not_found` and never reach a provider.
+
+```sh
+curl -s -H 'Host: models.example.internal' localhost:8080/v1/models
+curl -s -H 'Host: models.example.internal' localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' -d '{"model":"local/example-small","messages":[]}'
+```
+
+See `examples/multi-provider-byok` for OAuth subscriptions, token files and
+schema translation.

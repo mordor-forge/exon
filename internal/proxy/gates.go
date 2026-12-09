@@ -49,81 +49,99 @@ func (st *requestState) recordGateDecisions() {
 // defer; otherwise the response has been written (or the client is gone),
 // ok is false and st.outcome says why.
 func (h *Handler) admit(w http.ResponseWriter, st *requestState, r *http.Request) (_ *http.Request, release func(), ok bool) {
+	r, release, ok = h.admitAuth(w, st, r)
+	if !ok {
+		return nil, nil, false
+	}
+	gr, rel, ok := h.admitGuard(w, st, r)
+	if !ok {
+		release()
+		return nil, nil, false
+	}
+	authRelease := release
+	return gr, func() {
+		rel()
+		authRelease()
+	}, true
+}
+
+// admitAuth runs the AuthPolicy gate (when attached) and resolves the
+// request's tenant. See admit.
+func (h *Handler) admitAuth(w http.ResponseWriter, st *requestState, r *http.Request) (_ *http.Request, release func(), ok bool) {
 	rule := st.rule
 	st.tenant, st.metricTnt = defaultTenant, defaultTenant
-	var cancelExpiry context.CancelFunc
-	release = func() {
-		if cancelExpiry != nil {
-			cancelExpiry()
-		}
+	g := rule.Auth
+	if g == nil {
+		return r, noRelease, true
 	}
-	if g := rule.Auth; g != nil {
-		id, denial := g.Authenticate(r)
-		if denial != nil {
-			outcome := observability.AuthDeny
-			if denial.Reason == auth.ReasonPolicyError {
-				outcome = observability.AuthError
-			}
-			st.authDec.put(outcome, denial.Reason.String())
-			h.logger().Debug("request denied by AuthPolicy", "route", rule.Key,
-				"status", denial.Status, "reason", denial.Reason.String())
-			denial.Write(w)
-			st.outcome = observability.ReqDenied
-			return nil, nil, false
+	id, denial := g.Authenticate(r)
+	if denial != nil {
+		outcome := observability.AuthDeny
+		if denial.Reason == auth.ReasonPolicyError {
+			outcome = observability.AuthError
 		}
-		st.authDec.put(observability.AuthAllow, auth.ReasonOK.String())
-		// Clone deep-copies the headers: stripping never touches the
-		// server's request, and every attempt is built from the clean copy.
-		// Verified identity headers are injected per attempt, after the
-		// hop-by-hop headers named by the client's Connection header are
-		// removed (see outboundRequest), so a client cannot drop them.
-		out := r.Clone(r.Context())
-		g.StripInbound(out.Header)
-		st.identity = id
-		st.tenant, st.metricTnt = id.Tenant, id.MetricTenant
-		if !id.Expiry.IsZero() {
-			// Streams (SSE, chunked) end deterministically at exp + skew;
-			// cancelling the context also cancels the upstream request.
-			// The cause tells an expired token apart from a client that
-			// went away.
-			ctx, cancel := context.WithDeadlineCause(out.Context(), id.Expiry, auth.ErrTokenExpired)
-			cancelExpiry = cancel
-			st.expiry = id.Expiry
-			out = out.WithContext(ctx)
-		}
-		r = out
+		st.authDec.put(outcome, denial.Reason.String())
+		h.logger().Debug("request denied by AuthPolicy", "route", rule.Key,
+			"status", denial.Status, "reason", denial.Reason.String())
+		denial.Write(w)
+		st.outcome = observability.ReqDenied
+		return nil, nil, false
 	}
-	if g := rule.Guard; g != nil {
-		gr, rel, d := g.Admit(w, r, st.tenant)
-		if d.Canceled {
-			// The client left (or its token expired) while queued: nothing
-			// was admitted, so this is neither a shed nor a guard decision.
-			release()
-			if h.tokenExpired(st, r) {
-				h.writeExpired(w, st)
-				return nil, nil, false
-			}
-			st.outcome = observability.ReqAbort
-			return nil, nil, false
-		}
-		st.guardDec.put(d.Outcome.String(), d.Reason.String())
-		if d.Status != 0 {
-			h.logger().Debug("request denied by AIGuardPolicy", "route", rule.Key,
-				"status", d.Status, "reason", d.Reason.String())
-			d.WriteError(w)
-			release()
-			st.outcome = observability.ReqDenied
-			return nil, nil, false
-		}
-		r = gr
-		authRelease := release
-		release = func() {
-			rel()
-			authRelease()
-		}
+	st.authDec.put(observability.AuthAllow, auth.ReasonOK.String())
+	// Clone deep-copies the headers: stripping never touches the
+	// server's request, and every attempt is built from the clean copy.
+	// Verified identity headers are injected per attempt, after the
+	// hop-by-hop headers named by the client's Connection header are
+	// removed (see outboundRequest), so a client cannot drop them.
+	out := r.Clone(r.Context())
+	g.StripInbound(out.Header)
+	st.identity = id
+	st.tenant, st.metricTnt = id.Tenant, id.MetricTenant
+	release = noRelease
+	if !id.Expiry.IsZero() {
+		// Streams (SSE, chunked) end deterministically at exp + skew;
+		// cancelling the context also cancels the upstream request.
+		// The cause tells an expired token apart from a client that
+		// went away.
+		ctx, cancel := context.WithDeadlineCause(out.Context(), id.Expiry, auth.ErrTokenExpired)
+		release = func() { cancel() }
+		st.expiry = id.Expiry
+		out = out.WithContext(ctx)
 	}
-	return r, release, true
+	return out, release, true
 }
+
+// admitGuard runs the AIGuardPolicy gate (when attached) on behalf of
+// st.tenant. See admit.
+func (h *Handler) admitGuard(w http.ResponseWriter, st *requestState, r *http.Request) (_ *http.Request, release func(), ok bool) {
+	rule := st.rule
+	g := rule.Guard
+	if g == nil {
+		return r, noRelease, true
+	}
+	gr, rel, d := g.Admit(w, r, st.tenant)
+	if d.Canceled {
+		// The client left (or its token expired) while queued: nothing
+		// was admitted, so this is neither a shed nor a guard decision.
+		if h.tokenExpired(st, r) {
+			h.writeExpired(w, st)
+			return nil, nil, false
+		}
+		st.outcome = observability.ReqAbort
+		return nil, nil, false
+	}
+	st.guardDec.put(d.Outcome.String(), d.Reason.String())
+	if d.Status != 0 {
+		h.logger().Debug("request denied by AIGuardPolicy", "route", rule.Key,
+			"status", d.Status, "reason", d.Reason.String())
+		d.WriteError(w)
+		st.outcome = observability.ReqDenied
+		return nil, nil, false
+	}
+	return gr, rel, true
+}
+
+func noRelease() {}
 
 // tokenExpired reports whether r's context ended because the access token
 // expired while the client is still connected.

@@ -16,6 +16,7 @@ import (
 
 	"github.com/mordor-forge/exon/internal/aiguard"
 	"github.com/mordor-forge/exon/internal/auth"
+	"github.com/mordor-forge/exon/internal/credpool"
 	"github.com/mordor-forge/exon/internal/observability"
 	"github.com/mordor-forge/exon/internal/proxy"
 	"github.com/mordor-forge/exon/internal/router"
@@ -70,9 +71,11 @@ func New(ctx context.Context, opts Options) *Runtime {
 	reg := bprg.NewPartitionedRegistry(opts.MaxRoutes)
 	metrics := observability.NewRegistry()
 	authReg := auth.NewRegistry(auth.RegistryOptions{OnRefresh: metrics.JWKSRefresh, Logger: log})
-	table := router.NewTableWith(router.Registries{Governors: reg, Auth: authReg, Guard: aiguard.NewRegistry()})
+	credReg := credpool.NewRegistry(credpool.RegistryOptions{Logger: log, Events: metrics.CredentialEvents()})
+	table := router.NewTableWith(router.Registries{Governors: reg, Auth: authReg, Guard: aiguard.NewRegistry(), Creds: credReg})
 	metrics.SetGovernorSource(proxy.GovernorSource(table))
 	metrics.SetGuardSource(proxy.GuardSource(table))
+	metrics.SetCredentialSource(proxy.CredentialSource(table))
 	transports := proxy.NewHTTPTransportFactory()
 	h := proxy.NewHandler(table, transports, metrics)
 	h.Logger = log
@@ -97,8 +100,7 @@ func (rt *Runtime) Apply(ir *router.SnapshotIR) (*router.CompiledRouter, error) 
 	if err == nil {
 		rt.Telemetry.Sync(proxy.TelemetryConfigs(c))
 		rt.Transports.Prune(c)
-		rt.Metrics.Retain(proxy.RouteLabelSet(c))
-		rt.Metrics.RetainIssuers(proxy.IssuerSet(c))
+		proxy.RetainMetrics(rt.Metrics, c)
 	}
 	return c, err
 }

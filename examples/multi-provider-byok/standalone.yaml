@@ -1,0 +1,100 @@
+# Standalone (no Kubernetes) twin of this overlay:
+#   EXON_LLM_TEAM_A_KEY=... EXON_LLM_SHARED_KEY=... EXON_LLM_MESSAGES_KEY=... \
+#   EXON_LLM_REFRESH_TOKEN=... \
+#   go run ./cmd/exon standalone --config examples/multi-provider-byok/standalone.yaml
+# Secrets come from environment variables (valueEnv) or files (valueFile /
+# secretToken.filePath); they are never logged.
+listen:
+  http: ":8080"
+  metrics: ":9090"
+  health: ":8081"
+
+routes:
+  - name: llm
+    namespace: llm-gateway
+    hostnames: ["llm.example.internal"]
+    rules:
+      - name: openai
+        matches:
+          - path: { type: PathPrefix, value: /v1 }
+        backends: []
+        modelRouter:
+          maxTargetFailovers: 1
+          routes:
+            - name: local
+              match: { model: "local/*" }
+              advertisedModels: [{ id: local/example-small, ownedBy: self-hosted }]
+              targets:
+                - provider: local
+                  backendRef: { name: llm-local }
+                  rewriteModel: "$1"
+                - provider: hosted
+                  backendRef: { name: llm-openai-compatible }
+                  rewriteModel: example-small-hosted
+            - name: hosted
+              match: { model: "hosted/*" }
+              advertisedModels: [{ id: hosted/example-large, ownedBy: example }]
+              targets:
+                - provider: hosted
+                  backendRef: { name: llm-openai-compatible }
+                  rewriteModel: "$1"
+            - name: messages
+              match: { model: "messages/*" }
+              advertisedModels: [{ id: messages/example-reasoner, ownedBy: example }]
+              targets:
+                - provider: messages
+                  backendRef: { name: llm-messages-api }
+                  protocol: OpenAIChatToAnthropic
+                  rewriteModel: "$1"
+                  defaultMaxTokens: 8192
+
+backends:
+  - name: llm-openai-compatible
+    endpoints:
+      - url: https://api.openai-compatible.example.internal
+    credentialPool:
+      maxFailoverAttempts: 2
+      defaultCooldown: 60s
+      maxCooldown: 1h
+      slots:
+        - name: subscription
+          type: OAuth2Refresh
+          tier: Subscription
+          cooldownOnStatus: [401, 403, 429]
+          oauth2Refresh:
+            tokenURL: https://auth.openai-compatible.example.internal/oauth/token
+            clientID: exon-gateway
+            authStyle: PublicClient
+            refreshTokenSecretKeyRef: { valueEnv: EXON_LLM_REFRESH_TOKEN }
+        - name: team-a-key
+          type: StaticHeader
+          tier: BYOK
+          tenants: ["team-a"]
+          staticHeader: { header: Authorization, prefix: "Bearer ", valueEnv: EXON_LLM_TEAM_A_KEY }
+        - name: shared-key
+          type: StaticHeader
+          tier: BYOK
+          staticHeader: { header: Authorization, prefix: "Bearer ", valueEnv: EXON_LLM_SHARED_KEY }
+
+  - name: llm-messages-api
+    endpoints:
+      - url: https://api.messages.example.internal
+    credentialPool:
+      slots:
+        # A token file kept fresh by an external syncer:
+        # {"access_token":"...","expires_at":"2030-01-01T00:00:00Z"}
+        # A missing or expired file only takes this slot out of rotation.
+        - name: synced-token
+          type: SecretToken
+          tier: Subscription
+          secretToken: { filePath: /run/exon/messages-token.json, clockSkew: 30s }
+        - name: api-key
+          type: StaticHeader
+          tier: BYOK
+          staticHeader: { header: x-api-key, valueEnv: EXON_LLM_MESSAGES_KEY }
+
+  - name: llm-local
+    endpoints:
+      - url: http://gpu-node-1.example.internal:8000
+    transport:
+      dialTimeout: 2s

@@ -1,0 +1,74 @@
+# One endpoint, many providers. Clients send OpenAI chat requests with a
+# public model name; exon picks the route rule (exact > longest wildcard >
+# default), rewrites the model, translates the schema when needed and
+# fails over to the next target on 429/502/503/504 before anything is
+# committed to the client.
+apiVersion: exon.mordor-forge.io/v1alpha1
+kind: ModelRouterPolicy
+metadata:
+  name: llm
+  namespace: llm-gateway
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: llm
+      sectionName: openai
+  modelsEndpoint:
+    path: /v1/models
+  maxInspectBodyBytes: 4194304
+  maxTargetFailovers: 1
+  failoverOnStatus: [429, 502, 503, 504]
+  routes:
+    # Local models first, the hosted provider as overflow.
+    - name: local
+      match:
+        model: "local/*"
+      advertisedModels:
+        - id: local/example-small
+          ownedBy: self-hosted
+      targets:
+        - provider: local
+          backendRef:
+            group: exon.mordor-forge.io
+            kind: ExternalBackend
+            name: llm-local
+          rewriteModel: "$1"
+        - provider: hosted
+          backendRef:
+            group: exon.mordor-forge.io
+            kind: ExternalBackend
+            name: llm-openai-compatible
+          rewriteModel: example-small-hosted
+    # Hosted OpenAI-compatible models, unchanged on the wire (Passthrough).
+    - name: hosted
+      match:
+        model: "hosted/*"
+      advertisedModels:
+        - id: hosted/example-large
+          ownedBy: example
+      targets:
+        - provider: hosted
+          backendRef:
+            group: exon.mordor-forge.io
+            kind: ExternalBackend
+            name: llm-openai-compatible
+          rewriteModel: "$1"
+    # OpenAI clients reach a Messages-API provider: the request and the
+    # response (JSON or SSE) are translated, and usage keeps the provider's
+    # raw object under usage.x_exon_provider_usage.
+    - name: messages
+      match:
+        model: "messages/*"
+      advertisedModels:
+        - id: messages/example-reasoner
+          ownedBy: example
+      targets:
+        - provider: messages
+          backendRef:
+            group: exon.mordor-forge.io
+            kind: ExternalBackend
+            name: llm-messages-api
+          protocol: OpenAIChatToAnthropic
+          rewriteModel: "$1"
+          defaultMaxTokens: 8192

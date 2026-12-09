@@ -20,7 +20,9 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/mordor-forge/exon/internal/aiguard"
+	"github.com/mordor-forge/exon/internal/aimodel"
 	"github.com/mordor-forge/exon/internal/auth"
+	"github.com/mordor-forge/exon/internal/credpool"
 	"github.com/mordor-forge/exon/internal/observability"
 	"github.com/mordor-forge/exon/internal/router"
 	"github.com/mordor-forge/exon/internal/telemetry"
@@ -81,6 +83,10 @@ type StandaloneRoute struct {
 	// rule names its own (rule > route, like sectionName > HTTPRoute).
 	AuthPolicy    string `json:"authPolicy,omitempty"`
 	AIGuardPolicy string `json:"aiGuardPolicy,omitempty"`
+	// ModelRouter is a ModelRouterPolicy spec (minus targetRefs) for every
+	// rule of the route without its own; backendRef.name names a
+	// standalone backend.
+	ModelRouter *aimodel.PolicySpec `json:"modelRouter,omitempty"`
 }
 
 // StandaloneRule corresponds to an HTTPRoute rule.
@@ -92,6 +98,8 @@ type StandaloneRule struct {
 	Policy        string           `json:"policy,omitempty"`
 	AuthPolicy    string           `json:"authPolicy,omitempty"`
 	AIGuardPolicy string           `json:"aiGuardPolicy,omitempty"`
+	// ModelRouter overrides the route's modelRouter for this rule.
+	ModelRouter *aimodel.PolicySpec `json:"modelRouter,omitempty"`
 }
 
 // MatchSpec is an HTTPRoute match.
@@ -182,7 +190,11 @@ type StandaloneBackend struct {
 		ServerName         string `json:"serverName,omitempty"`
 	} `json:"tls,omitempty"`
 	AuthHeaders []AuthHeaderSpec `json:"authHeaders,omitempty"`
-	Transport   *struct {
+	// CredentialPool mirrors ExternalBackend.spec.credentialPool; secrets
+	// come from value / valueEnv / valueFile refs (never Secret names) and
+	// secretToken may read a file (filePath).
+	CredentialPool *credpool.PoolSpec `json:"credentialPool,omitempty"`
+	Transport      *struct {
 		EnableH2C           bool   `json:"enableH2C,omitempty"`
 		MaxIdleConnsPerHost int    `json:"maxIdleConnsPerHost,omitempty"`
 		DialTimeout         string `json:"dialTimeout,omitempty"`
@@ -326,7 +338,34 @@ func (c *StandaloneConfig) ToIR(baseDir string) (*router.SnapshotIR, error) {
 			}
 			pool.AuthHeaders = append(pool.AuthHeaders, router.AuthHeader{Name: ah.Header, Value: ah.Prefix + v})
 		}
+		if b.CredentialPool != nil {
+			cp, err := b.CredentialPool.Build(b.Name, credpool.BuildOptions{Resolve: credpool.LocalResolver(baseDir), BaseDir: baseDir})
+			if err != nil {
+				return nil, fmt.Errorf("backend %q: credentialPool: %w", b.Name, err)
+			}
+			if len(cp.SlotErrors) > 0 {
+				msgs := make([]string, 0, len(cp.SlotErrors))
+				for _, se := range cp.SlotErrors {
+					msgs = append(msgs, se.Slot+": "+se.Reason)
+				}
+				return nil, fmt.Errorf("backend %q: credentialPool: unresolved slots: %s", b.Name, strings.Join(msgs, "; "))
+			}
+			pool.CredentialPool = cp
+		}
 		ir.Backends[b.Name] = pool
+	}
+	// Model targets name standalone backends; their default upstream Host
+	// is the TLS server name or the single endpoint's host.
+	resolveModelBackend := func(ref aimodel.BackendRefSpec) (aimodel.BackendTarget, error) {
+		pool, ok := ir.Backends[ref.Name]
+		if !ok {
+			return aimodel.BackendTarget{}, fmt.Errorf("unknown backend %q", ref.Name)
+		}
+		host := pool.Transport.ServerName
+		if host == "" && len(pool.Endpoints) == 1 {
+			host = pool.Endpoints[0].Host
+		}
+		return aimodel.BackendTarget{ID: pool.ID, DefaultHost: host}, nil
 	}
 	policies := map[string]*router.PolicyConfig{}
 	for _, p := range c.Policies {
@@ -459,6 +498,29 @@ func (c *StandaloneConfig) ToIR(baseDir string) (*router.SnapshotIR, error) {
 					return nil, fmt.Errorf("rule %s: unknown aiGuardPolicy %q", rr.Key, name)
 				}
 				rr.Guard = gc
+			}
+			if spec := rl.ModelRouter; spec != nil || rt.ModelRouter != nil {
+				if spec == nil {
+					spec = rt.ModelRouter
+				}
+				var refErrs []string
+				mc, err := spec.Build("standalone/"+rr.Key, func(ref aimodel.BackendRefSpec) (aimodel.BackendTarget, error) {
+					bt, err := resolveModelBackend(ref)
+					if err != nil {
+						refErrs = append(refErrs, err.Error())
+					}
+					return bt, err
+				})
+				if err == nil && len(mc.Unresolved) > 0 {
+					err = errors.New(strings.Join(mc.Unresolved, "; "))
+				}
+				if err != nil {
+					if len(refErrs) > 0 {
+						err = fmt.Errorf("%w (%s)", err, strings.Join(refErrs, "; "))
+					}
+					return nil, fmt.Errorf("rule %s: modelRouter: %w", rr.Key, err)
+				}
+				rr.ModelRouter = mc
 			}
 			ir.Rules = append(ir.Rules, rr)
 		}
@@ -593,8 +655,7 @@ func (r *Reloader) Reload() error {
 						r.Telemetry.Sync(TelemetryConfigs(c))
 					}
 					if r.Metrics != nil {
-						r.Metrics.Retain(RouteLabelSet(c))
-						r.Metrics.RetainIssuers(IssuerSet(c))
+						RetainMetrics(r.Metrics, c)
 					}
 				}
 			}

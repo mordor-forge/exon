@@ -1,0 +1,98 @@
+# Every hostname below is a placeholder: point them at your own providers.
+#
+# llm-openai-compatible: an OpenAI-compatible provider used two ways. The
+# subscription slot refreshes an OAuth 2.0 access token in memory
+# (grant_type=refresh_token); when it is rate limited (429) or rejected
+# (401/403) it cools down and requests fail over, before anything reaches
+# the client, to the pay-as-you-go API keys.
+apiVersion: exon.mordor-forge.io/v1alpha1
+kind: ExternalBackend
+metadata:
+  name: llm-openai-compatible
+  namespace: llm-gateway
+spec:
+  endpoints:
+    - url: https://api.openai-compatible.example.internal
+  credentialPool:
+    maxFailoverAttempts: 2
+    maxFailoverBodyBytes: 1048576
+    defaultCooldown: 60s
+    maxCooldown: 1h
+    slots:
+      - name: subscription
+        type: OAuth2Refresh
+        tier: Subscription
+        cooldownOnStatus: [401, 403, 429]
+        oauth2Refresh:
+          tokenURL: https://auth.openai-compatible.example.internal/oauth/token
+          clientID: exon-gateway
+          authStyle: PublicClient
+          refreshTokenSecretKeyRef:
+            name: llm-subscription
+            key: refresh_token
+      - name: team-a-key
+        type: StaticHeader
+        tier: BYOK
+        tenants: ["team-a"]
+        staticHeader:
+          header: Authorization
+          prefix: "Bearer "
+          secretKeyRef:
+            name: llm-api-keys
+            key: team-a
+      - name: shared-key
+        type: StaticHeader
+        tier: BYOK
+        staticHeader:
+          header: Authorization
+          prefix: "Bearer "
+          secretKeyRef:
+            name: llm-api-keys
+            key: shared
+---
+# llm-messages-api: an Anthropic Messages-compatible provider. The first
+# slot carries a short-lived token kept fresh in a Secret by an external
+# syncer (exon only reads it, live, and never writes Secrets); the second
+# is a plain API key.
+apiVersion: exon.mordor-forge.io/v1alpha1
+kind: ExternalBackend
+metadata:
+  name: llm-messages-api
+  namespace: llm-gateway
+spec:
+  endpoints:
+    - url: https://api.messages.example.internal
+  credentialPool:
+    slots:
+      - name: synced-token
+        type: SecretToken
+        tier: Subscription
+        secretToken:
+          accessTokenSecretKeyRef:
+            name: llm-synced-token
+            key: access_token
+          expiresAtSecretKeyRef:
+            name: llm-synced-token
+            key: expires_at
+          clockSkew: 30s
+      - name: api-key
+        type: StaticHeader
+        tier: BYOK
+        staticHeader:
+          header: x-api-key
+          secretKeyRef:
+            name: llm-api-keys
+            key: messages
+---
+# llm-local: an OpenAI-compatible server on your own GPU node. No
+# credentials; requests pass through byte for byte.
+apiVersion: exon.mordor-forge.io/v1alpha1
+kind: ExternalBackend
+metadata:
+  name: llm-local
+  namespace: llm-gateway
+spec:
+  endpoints:
+    - url: http://gpu-node-1.example.internal:8000
+  transport:
+    dialTimeout: 2s

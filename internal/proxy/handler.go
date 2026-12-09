@@ -23,6 +23,7 @@ import (
 
 	"github.com/mordor-forge/exon/internal/aiguard"
 	"github.com/mordor-forge/exon/internal/auth"
+	"github.com/mordor-forge/exon/internal/credpool"
 	"github.com/mordor-forge/exon/internal/observability"
 	"github.com/mordor-forge/exon/internal/router"
 	"github.com/mordor-forge/exon/internal/telemetry"
@@ -145,6 +146,20 @@ type requestState struct {
 	authDec   gateDecision                 // pending exon_auth_decisions_total sample
 	guardDec  gateDecision                 // pending exon_aiguard_decisions_total sample
 	outcome   observability.RequestOutcome // set by gate helpers that write the response
+
+	rt       *router.CompiledRouter
+	eligible bool // BPRG active mode (abort-and-restart) for this request
+
+	// Credential pool of the current attempt's backend (nil: none).
+	credPool      *credpool.Pool
+	lease         *credpool.Lease
+	credTried     credpool.Tried // slots that already failed over on credPool
+	credFailovers int
+	credRetry     time.Duration // Retry-After of an exhausted pool
+
+	ai       *aiState              // model-routed request (nil: static routing)
+	respTap  io.Writer             // passive copy of the response body (nil: none)
+	respHook func(dst http.Header) // extra response headers before commit
 }
 
 type attemptResult uint8
@@ -158,7 +173,59 @@ const (
 	resConfigErr    // the backend's transport cannot be built: permanent, never retried
 	resBodyTooLarge // the streamed request body crossed the AIGuardPolicy cap
 	resExpired      // the access token expired before the response was committed
+	resCredFailover // the credential slot cooled down pre-commit: retry on the next slot
+	resTargetFailover
 )
+
+// loopEnd is how an attempt loop ended. Except for endDone, no response has
+// been written: the caller either writes the error (writeLoopEnd) or, on a
+// model-routed rule, fails over to the next target.
+type loopEnd uint8
+
+const (
+	endDone loopEnd = iota // response written (or the client left mid-stream)
+	endClientGone
+	endExpired
+	endBodyTooLarge
+	endCold // on-demand backend scaled to zero or refusing connections
+	endNoEndpoints
+	endTransport
+	endConfig
+	endUpstream
+	endCredExhausted
+	endCredUnavailable
+	endTargetFailover // pre-commit status in failoverOnStatus (response discarded)
+)
+
+func (e loopEnd) String() string {
+	switch e {
+	case endDone:
+		return "done"
+	case endClientGone:
+		return "client_gone"
+	case endExpired:
+		return "token_expired"
+	case endBodyTooLarge:
+		return "body_too_large"
+	case endCold:
+		return "cold_backend"
+	case endNoEndpoints:
+		return "no_endpoints"
+	case endTransport:
+		return "transport"
+	case endConfig:
+		return "config"
+	case endUpstream:
+		return "upstream"
+	case endCredExhausted:
+		return "credentials_exhausted"
+	case endCredUnavailable:
+		return "credentials_unavailable"
+	case endTargetFailover:
+		return "status_failover"
+	}
+	return "unknown"
+}
 
 var bufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
 
@@ -248,6 +315,16 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 		}
 	}()
 
+	st.tenant, st.metricTnt = defaultTenant, defaultTenant
+	st.rt = rt
+
+	// A ModelRouterPolicy rule runs its own pipeline (SPEC_V03 §2): auth,
+	// model resolution, then the AI guard on the resolved public model.
+	if rule.ModelRouter != nil {
+		outcome = h.serveModel(w, st)
+		return
+	}
+
 	// AuthPolicy, then AIGuardPolicy (SPEC_V02 §2): both run before any
 	// backend is considered, so unauthenticated or out-of-policy requests
 	// never learn anything about the upstream.
@@ -258,33 +335,28 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 			return
 		}
 		defer release()
-		r = gr
 		st.r = gr
 	}
+	outcome = h.forward(w, st)
+}
 
+// forward serves an admitted request from the rule's static backendRefs.
+func (h *Handler) forward(w http.ResponseWriter, st *requestState) observability.RequestOutcome {
+	r, rule := st.r, st.rule
 	// Gateway API: requests apportioned to an invalid backendRef get a 500;
 	// a valid backend without ready endpoints gets a 503 below.
 	if f := rule.InvalidFraction; f > 0 && (f >= 1 || mrand.Float64() < f) {
-		outcome = observability.ReqErr
 		http.Error(w, "invalid backend reference", http.StatusInternalServerError)
-		return
+		return observability.ReqErr
 	}
 	if rule.Picker.Len() == 0 {
-		// A scaled-to-zero on-demand backend has no endpoints at all.
-		if h.coldBackend(w, st) {
-			outcome = st.outcome
-			return
-		}
-		outcome = observability.ReqUnavailable
-		http.Error(w, "no healthy endpoints", http.StatusServiceUnavailable)
-		return
+		return h.writeLoopEnd(w, st, h.noEndpoints(st), observability.ReqErr, false)
 	}
 
 	pol := st.pol
-	eligible := false
 	if pol != nil && rule.Governor != nil {
 		st.idempotent = isEligible(r, pol)
-		eligible = pol.Enabled && st.idempotent
+		st.eligible = pol.Enabled && st.idempotent
 		// Disabled policies observe idempotent traffic passively.
 		st.observe = st.idempotent
 		if h.Telemetry != nil && pol.Telemetry.Mode == router.TelemetryMetricsAPI {
@@ -293,43 +365,84 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 	}
 	st.hasBody = r.Body != nil && r.Body != http.NoBody
 	if st.hasBody {
-		switch {
-		case !eligible:
+		// Bodies are buffered (and so replayable) up to the larger of the
+		// BPRG retry limit (eligible requests only) and the credential
+		// failover limit; BPRG eligibility itself still requires the body to
+		// fit the retry limit.
+		retryLimit := int64(-1)
+		if st.eligible {
+			if r.ContentLength > pol.Idempotency.MaxRetryBodyBytes {
+				st.eligible, st.observe = false, false
+			} else {
+				retryLimit = pol.Idempotency.MaxRetryBodyBytes
+			}
+		}
+		limit := retryLimit
+		if cl := rule.CredBufferLimit; cl > limit && r.ContentLength <= cl {
+			limit = cl
+		}
+		if limit < 0 {
 			st.stream = h.watchBody(st, r.Body)
-		case r.ContentLength > pol.Idempotency.MaxRetryBodyBytes:
-			eligible, st.observe = false, false
-			st.stream = h.watchBody(st, r.Body)
-		default:
-			limit := pol.Idempotency.MaxRetryBodyBytes
+		} else {
 			buf, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 			if err != nil {
 				switch {
 				case st.clientCtx.Err() != nil:
-					outcome = observability.ReqAbort
+					return observability.ReqAbort
 				case h.tokenExpired(st, r):
 					h.writeExpired(w, st)
-					outcome = st.outcome
+					return st.outcome
 				case aiguard.BodyTooLarge(err):
 					h.guardBodyTooLarge(w, st)
-					outcome = st.outcome
+					return st.outcome
 				default:
-					outcome = observability.ReqErr
 					http.Error(w, "error reading request body", http.StatusBadRequest)
+					return observability.ReqErr
 				}
-				return
+			}
+			if retryLimit >= 0 && int64(len(buf)) > retryLimit {
+				// Too large to replay for BPRG: run exactly once, unreset.
+				st.eligible, st.observe = false, false
 			}
 			if int64(len(buf)) > limit {
-				// Too large to replay: stitch and run exactly once, unreset.
-				eligible, st.observe = false, false
+				// Too large to replay at all: stitch and stream.
 				st.stream = h.watchBody(st, io.MultiReader(bytes.NewReader(buf), r.Body))
 			} else {
 				st.body = buf
 			}
 		}
 	}
+	end, out := h.runAttempts(w, st, rule.Picker)
+	return h.writeLoopEnd(w, st, end, out, false)
+}
 
+// noEndpoints is the loop end of a backend without endpoints: a scaled-to-
+// zero on-demand backend is cold, anything else has no healthy endpoints.
+func (h *Handler) noEndpoints(st *requestState) loopEnd {
+	if h.onDemand(st) {
+		return endCold
+	}
+	return endNoEndpoints
+}
+
+// onDemand reports whether the rule's AIGuardPolicy declares an on-demand
+// backend (cold-backend answers instead of 502 / 503).
+func (h *Handler) onDemand(st *requestState) bool {
+	g := st.rule.Guard
+	return g != nil && g.Config().OnDemand != nil
+}
+
+// runAttempts runs the attempt loop of one backend pool (picker) until a
+// response is written or the loop gives up. It never writes an error itself
+// (see loopEnd).
+func (h *Handler) runAttempts(w http.ResponseWriter, st *requestState, picker *router.Picker) (loopEnd, observability.RequestOutcome) {
+	if picker.Len() == 0 {
+		return h.noEndpoints(st), observability.ReqUnavailable
+	}
+	clk := h.clock()
+	r, rule, pol := st.r, st.rule, st.pol
 	maxAttempts := 1
-	if eligible {
+	if st.eligible {
 		maxAttempts = max(1, pol.Governor.MaxAttempts)
 	}
 	retryTransport := pol == nil || pol.Classifier.RetryTransportErrors
@@ -338,7 +451,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 	// Dial failover visits each endpoint at most once and never exceeds the
 	// request's attempt budget, so a dead single-endpoint pool is tried once
 	// and maxAttempts=1 (or a non-eligible request) never fails over.
-	transportBudget := min(rule.Picker.Len(), maxAttempts)
+	transportBudget := min(picker.Len(), maxAttempts)
 	transportFailures, dialTimeouts := 0, 0
 	excludePrev := pol == nil || pol.ExcludePreviousEndpoint
 
@@ -350,24 +463,24 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 		// attempt was being torn down): never start another upstream
 		// request on its behalf.
 		if r.Context().Err() != nil {
-			outcome = observability.ReqAbort
 			if h.tokenExpired(st, r) {
-				h.writeExpired(w, st)
-				outcome = st.outcome
+				return endExpired, observability.ReqDenied
 			}
-			return
+			return endClientGone, observability.ReqAbort
 		}
-		ep := rule.Picker.Pick(mrand.Float64(), &ex)
+		ep := picker.Pick(mrand.Float64(), &ex)
+		if end := h.acquireCredential(st, ep); end != endDone {
+			return end, observability.ReqUnavailable
+		}
 		var timeout time.Duration
 		bounded := false
-		if eligible && attemptIdx+1 < maxAttempts {
+		if st.eligible && attemptIdx+1 < maxAttempts {
 			timeout, bounded = rule.Governor.SampleTimeout(attemptIdx)
 		}
 		res, out := h.attempt(w, st, ep, attemptIdx, bounded, timeout, abortAt)
 		switch res {
 		case resDone:
-			outcome = out
-			return
+			return endDone, out
 		case resTimerAbort:
 			abortAt = clk.Now()
 			if excludePrev {
@@ -375,24 +488,23 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 			}
 			attemptIdx++
 			continue
+		case resCredFailover:
+			// Same governor attempt, next credential slot.
+			continue
+		case resTargetFailover:
+			return endTargetFailover, observability.ReqErr
 		case resClientGone:
-			outcome = observability.ReqAbort
-			return
+			return endClientGone, observability.ReqAbort
 		case resExpired:
-			h.writeExpired(w, st)
-			outcome = st.outcome
-			return
+			return endExpired, observability.ReqDenied
 		case resBodyTooLarge:
-			h.guardBodyTooLarge(w, st)
-			outcome = st.outcome
-			return
+			return endBodyTooLarge, observability.ReqDenied
 		case resTransportErr:
 			// An on-demand backend that refuses connections is stopped or
 			// starting: answer 503 + Retry-After at once instead of
 			// failing over across a pool that is cold as a whole.
-			if st.connRefused && h.coldBackend(w, st) {
-				outcome = st.outcome
-				return
+			if st.connRefused && h.onDemand(st) {
+				return endCold, observability.ReqUnavailable
 			}
 			transportFailures++
 			if st.dialTimeout {
@@ -406,18 +518,98 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 				ex.Add(ep.Index)
 				continue
 			}
-			outcome = observability.ReqErr
-			http.Error(w, "upstream unavailable", http.StatusBadGateway)
-			return
+			return endTransport, observability.ReqErr
 		case resConfigErr:
-			outcome = observability.ReqErr
-			http.Error(w, "upstream misconfigured", http.StatusBadGateway)
-			return
+			return endConfig, observability.ReqErr
 		default:
-			outcome = observability.ReqErr
-			http.Error(w, "upstream error", http.StatusBadGateway)
+			return endUpstream, observability.ReqErr
+		}
+	}
+}
+
+// acquireCredential leases a credential slot for ep's backend (when it has
+// a credential pool). It returns endDone on success (or without a pool).
+func (h *Handler) acquireCredential(st *requestState, ep *router.PickedEndpoint) loopEnd {
+	st.lease = nil
+	var pool *credpool.Pool
+	if st.rt != nil {
+		pool = st.rt.CredentialPool(ep.Pool.ID)
+	}
+	if pool != st.credPool {
+		st.credPool, st.credTried, st.credFailovers = pool, 0, 0
+	}
+	if pool == nil {
+		return endDone
+	}
+	l, err := pool.Acquire(st.r.Context(), st.tenant, st.credTried)
+	if err != nil {
+		var ex *credpool.ExhaustedError
+		switch {
+		case errors.As(err, &ex):
+			st.credRetry = ex.RetryAfter
+			return endCredExhausted
+		case st.r.Context().Err() != nil:
+			if h.tokenExpired(st, st.r) {
+				return endExpired
+			}
+			return endClientGone
+		default:
+			return endCredUnavailable
+		}
+	}
+	st.lease = l
+	return endDone
+}
+
+// writeLoopEnd writes the error response of a loop that ended without one
+// and returns the request outcome. jsonErrors selects the OpenAI-compatible
+// JSON envelope (model-routed rules) over the plain-text v0.1 bodies.
+func (h *Handler) writeLoopEnd(w http.ResponseWriter, st *requestState, end loopEnd, out observability.RequestOutcome, jsonErrors bool) observability.RequestOutcome {
+	plain := func(status int, msg, code string) {
+		if jsonErrors {
+			writeAIError(w, status, code, msg, 0)
 			return
 		}
+		http.Error(w, msg, status)
+	}
+	switch end {
+	case endDone:
+		return out
+	case endClientGone:
+		return observability.ReqAbort
+	case endExpired:
+		h.writeExpired(w, st)
+		return st.outcome
+	case endBodyTooLarge:
+		h.guardBodyTooLarge(w, st)
+		return st.outcome
+	case endCold:
+		if h.coldBackend(w, st) {
+			return st.outcome
+		}
+		plain(http.StatusServiceUnavailable, "no healthy endpoints", "no_healthy_endpoints")
+		return observability.ReqUnavailable
+	case endNoEndpoints:
+		plain(http.StatusServiceUnavailable, "no healthy endpoints", "no_healthy_endpoints")
+		return observability.ReqUnavailable
+	case endTransport:
+		plain(http.StatusBadGateway, "upstream unavailable", "upstream_unavailable")
+		return observability.ReqErr
+	case endConfig:
+		plain(http.StatusBadGateway, "upstream misconfigured", "upstream_misconfigured")
+		return observability.ReqErr
+	case endCredExhausted:
+		secs := max(1, int(math.Ceil(st.credRetry.Seconds())))
+		writeAIError(w, http.StatusTooManyRequests, "credentials_exhausted",
+			"every upstream credential of this backend is cooling down; retry later", secs)
+		return observability.ReqUnavailable
+	case endCredUnavailable:
+		writeAIError(w, http.StatusServiceUnavailable, "credentials_unavailable",
+			"no upstream credential of this backend is available", 0)
+		return observability.ReqUnavailable
+	default:
+		plain(http.StatusBadGateway, "upstream error", "upstream_error")
+		return observability.ReqErr
 	}
 }
 
@@ -547,7 +739,17 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 		}
 	}
 
-	buffered := st.pol != nil && st.pol.StreamingMode == router.StreamingBuffered && st.observe
+	if pre := h.preCommit(st, resp); pre != resDone {
+		// A credential cooldown or target failover status: the response is
+		// discarded before anything reaches the client, and it is not a
+		// service-time sample of this route (AT-V03-07).
+		_ = resp.Body.Close()
+		record(bprg.OutcomeErr, observability.AttemptErr, false)
+		return pre, observability.ReqErr
+	}
+
+	buffered := st.pol != nil && st.pol.StreamingMode == router.StreamingBuffered && st.observe &&
+		(st.ai == nil || !st.ai.req.Stream)
 	var prefix []byte
 	overflow := false
 	if buffered {
@@ -596,8 +798,44 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 		ao, reqOut = observability.AttemptErr, observability.ReqErr
 	}
 	record(oc, ao, true)
-	h.writeResponse(w, st, ep, resp, prefix)
+	if st.ai != nil {
+		h.writeAIResponse(w, st, ep, resp, prefix)
+	} else {
+		h.writeResponse(w, st, ep, resp, prefix)
+	}
 	return resDone, reqOut
+}
+
+// preCommit inspects an upstream response before anything is committed
+// downstream. A status in the leased slot's cooldownOnStatus cools the slot
+// down and, when the body can be replayed and the pool's failover budget
+// allows, retries on the next slot. Otherwise a status in the
+// ModelRouterPolicy's failoverOnStatus advances to the next target. It
+// returns resDone to forward the response.
+func (h *Handler) preCommit(st *requestState, resp *http.Response) attemptResult {
+	replayable := !st.hasBody || st.body != nil
+	status := resp.StatusCode
+	if l := st.lease; l != nil {
+		pool := st.credPool
+		if status == http.StatusUnauthorized {
+			// A rejected OAuth2 access token is refreshed on next use.
+			pool.Invalidate(l)
+		}
+		if l.CooldownOn(status) {
+			d := pool.Cooldown(l, status, resp.Header.Get("Retry-After"))
+			h.logger().Debug("credential slot cooling down", "route", st.rule.Key, "backend", pool.BackendID(),
+				"slot", l.Slot, "status", status, "cooldown", d)
+			if replayable && st.credFailovers < pool.Config().MaxFailoverAttempts {
+				st.credFailovers++
+				st.credTried = st.credTried.With(l.Index)
+				return resCredFailover
+			}
+		}
+	}
+	if ai := st.ai; ai != nil && ai.hasNext && replayable && ai.cfg.FailoverOn(status) {
+		return resTargetFailover
+	}
+	return resDone
 }
 
 // errClass returns a coarse, secret-free error description for logs.
@@ -673,8 +911,17 @@ func (h *Handler) outboundRequest(ctx context.Context, st *requestState, ep *rou
 		st.rule.Auth.InjectIdentity(out.Header, st.identity)
 	}
 	applyHeaderModifier(out.Header, st.rule.RequestHeaders)
+	if st.ai != nil {
+		st.ai.applyTarget(out)
+	}
+	// Static backend credentials, then the leased slot's (slot wins).
 	for _, ah := range ep.Pool.AuthHeaders {
 		out.Header.Set(ah.Name, ah.Value)
+	}
+	if l := st.lease; l != nil {
+		for _, hd := range l.Headers {
+			out.Header.Set(hd.Name, hd.Value)
+		}
 	}
 	switch {
 	case st.body != nil && len(st.body) == 0:
@@ -741,18 +988,7 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 		dst[k] = append(dst[k][:0:0], vs...)
 	}
 	removeHopHeaders(dst)
-	applyHeaderModifier(dst, st.rule.ResponseHeaders)
-	if st.pol != nil && st.pol.DebugHeaders && st.rule.Governor != nil {
-		dst.Set("X-Exon-Mode", st.rule.Governor.Mode().String())
-		dst.Set("X-Exon-Attempts", strconv.Itoa(st.attempts))
-		tau := st.rule.Governor.ActiveTauSecs()
-		if math.IsInf(tau, 0) {
-			dst.Set("X-Exon-Active-Tau-Ms", "inf")
-		} else {
-			dst.Set("X-Exon-Active-Tau-Ms", strconv.FormatFloat(tau*1000, 'f', 3, 64))
-		}
-		dst.Set("X-Exon-Endpoint-Hash", ep.Hash)
-	}
+	h.responseHeaders(dst, st, ep)
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
 	defer setWriteDeadline(rc, st.expiry)()
@@ -770,6 +1006,9 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 			st.truncated = true // client gone or write deadline (token expiry) hit
 			return
 		}
+		if st.respTap != nil {
+			_, _ = st.respTap.Write(prefix)
+		}
 		if flush {
 			_ = rc.Flush()
 		}
@@ -786,6 +1025,9 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				st.truncated = true // client gone or write deadline (token expiry) hit
 				return
+			}
+			if st.respTap != nil {
+				_, _ = st.respTap.Write(buf[:n])
 			}
 			if flush {
 				_ = rc.Flush()
@@ -813,6 +1055,29 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 		for _, v := range vs {
 			dst.Add(http.TrailerPrefix+k, v)
 		}
+	}
+}
+
+// responseHeaders applies the rule's ResponseHeaderModifier, the debug
+// headers and the request's extra headers (routing / credential slot).
+func (h *Handler) responseHeaders(dst http.Header, st *requestState, ep *router.PickedEndpoint) {
+	applyHeaderModifier(dst, st.rule.ResponseHeaders)
+	if st.pol != nil && st.pol.DebugHeaders && st.lease != nil && st.ai == nil {
+		dst.Set("X-Exon-Credential-Slot", st.lease.Slot)
+	}
+	if st.respHook != nil {
+		st.respHook(dst)
+	}
+	if st.pol != nil && st.pol.DebugHeaders && st.rule.Governor != nil {
+		dst.Set("X-Exon-Mode", st.rule.Governor.Mode().String())
+		dst.Set("X-Exon-Attempts", strconv.Itoa(st.attempts))
+		tau := st.rule.Governor.ActiveTauSecs()
+		if math.IsInf(tau, 0) {
+			dst.Set("X-Exon-Active-Tau-Ms", "inf")
+		} else {
+			dst.Set("X-Exon-Active-Tau-Ms", strconv.FormatFloat(tau*1000, 'f', 3, 64))
+		}
+		dst.Set("X-Exon-Endpoint-Hash", ep.Hash)
 	}
 }
 

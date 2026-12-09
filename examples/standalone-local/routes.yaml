@@ -1,5 +1,6 @@
 # exon standalone example: two local replicas behind one governed route,
-# plus an OAuth 2.1-protected, LLM-guarded inference route.
+# an OAuth 2.1-protected, LLM-guarded inference route, and a model-routed
+# OpenAI-compatible endpoint with a BYOK credential pool.
 # Run two dummy upstreams (see README.md), then:
 #   go run ./cmd/exon standalone --config examples/standalone-local/routes.yaml
 listen:
@@ -45,6 +46,34 @@ routes:
         backends:
           - name: inference
 
+  # Model routing (ModelRouterPolicy parity): `local/*` models go to the
+  # local inference server untouched; `cloud/*` models go to a hosted
+  # OpenAI-compatible provider through a two-key credential pool.
+  - name: models
+    namespace: local
+    hostnames: ["models.example.internal"]
+    rules:
+      - name: openai
+        matches:
+          - path: { type: PathPrefix, value: /v1 }
+        backends: []
+        modelRouter:
+          routes:
+            - name: local
+              match: { model: "local/*" }
+              advertisedModels: [{ id: local/example-small, ownedBy: local }]
+              targets:
+                - provider: local
+                  backendRef: { name: inference }
+                  rewriteModel: "$1"
+            - name: cloud
+              match: { model: "cloud/*" }
+              advertisedModels: [{ id: cloud/example-large, ownedBy: example }]
+              targets:
+                - provider: cloud
+                  backendRef: { name: cloud }
+                  rewriteModel: "$1"
+
 backends:
   - name: replicas
     endpoints:
@@ -57,6 +86,22 @@ backends:
   - name: inference
     endpoints:
       - url: http://127.0.0.1:9201
+
+  # A hosted provider with two API keys: while key-1 is rate limited (429,
+  # honouring Retry-After) requests fail over to key-2 before anything
+  # reaches the client. Prefer `valueEnv: NAME` or `valueFile: path` over
+  # inline values; the placeholders below only keep the example loadable.
+  - name: cloud
+    endpoints:
+      - url: https://api.cloud.example.internal
+    credentialPool:
+      slots:
+        - name: key-1
+          type: StaticHeader
+          staticHeader: { header: Authorization, prefix: "Bearer ", value: REPLACE_ME_1 }
+        - name: key-2
+          type: StaticHeader
+          staticHeader: { header: Authorization, prefix: "Bearer ", value: REPLACE_ME_2 }
 
 authPolicies:
   - name: oauth
