@@ -279,7 +279,9 @@ spec:
                     - GET
                     - HEAD
                     - OPTIONS
-                    description: SafeMethods are always eligible for abort-and-restart.
+                    description: |-
+                      SafeMethods are always eligible for abort-and-restart. An explicit
+                      empty list disables method-based eligibility.
                     items:
                       type: string
                     type: array

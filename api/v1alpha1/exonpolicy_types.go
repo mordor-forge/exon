@@ -31,10 +31,11 @@ type PolicyTargetReference struct {
 
 // IdempotencySpec configures the fail-closed retry eligibility gate.
 type IdempotencySpec struct {
-	// SafeMethods are always eligible for abort-and-restart.
+	// SafeMethods are always eligible for abort-and-restart. An explicit
+	// empty list disables method-based eligibility.
 	// +kubebuilder:default={"GET","HEAD","OPTIONS"}
 	// +optional
-	SafeMethods []string `json:"safeMethods,omitempty"`
+	SafeMethods []string `json:"safeMethods"` // no omitempty: [] must survive the translator's JSON round trip
 	// IdempotencyKeyHeader, when present on a request, makes it eligible.
 	// +optional
 	IdempotencyKeyHeader string `json:"idempotencyKeyHeader,omitempty"`

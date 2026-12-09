@@ -596,3 +596,22 @@ func TestIntersectHosts(t *testing.T) {
 		}
 	}
 }
+
+// An explicit `safeMethods: []` must survive the ExonPolicy -> PolicySpec
+// JSON round trip; otherwise it silently reverts to the GET/HEAD/OPTIONS
+// defaults and re-enables restarts the user disabled.
+func TestReconcilePolicyExplicitEmptySafeMethods(t *testing.T) {
+	empty := policy("ai", "nosafe", t0, routeTarget("chat", ""))
+	empty.Spec.Idempotency = &v1alpha1.IdempotencySpec{SafeMethods: []string{}}
+	h := newHarness(t, gatewayClass(), gateway(),
+		httpRoute("ai", "chat", "chat.example.internal", t0, ruleSpec{name: "chat-rule", backend: svcRef("", "llm", 80)}),
+		service("ai", "llm"), endpointSlice("ai", "llm", "10.0.0.1"), empty)
+	h.reconcile()
+	r := h.rule("ai/chat/chat-rule")
+	if r.Policy == nil {
+		t.Fatal("policy not bound")
+	}
+	if got := r.Policy.Idempotency.SafeMethods; got == nil || len(got) != 0 {
+		t.Fatalf("SafeMethods = %#v, want explicit empty list", got)
+	}
+}
