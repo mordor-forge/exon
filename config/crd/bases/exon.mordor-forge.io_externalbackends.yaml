@@ -88,6 +88,497 @@ spec:
                       > 0
                 maxItems: 16
                 type: array
+              credentialPool:
+                description: |-
+                  CredentialPool adds ordered, tenant-pinnable credential slots with
+                  rate-limit cooldowns and OAuth 2.0 upstream token acquisition. Static
+                  authHeaders apply first; the selected slot's headers win on conflict.
+                properties:
+                  defaultCooldown:
+                    description: |-
+                      DefaultCooldown is used when a cooldown status lacks a Retry-After
+                      header (default 60s, range 1s..24h).
+                    maxLength: 32
+                    pattern: ^([0-9]+(\.[0-9]+)?(s|m|h))+$
+                    type: string
+                  disableSharedFallback:
+                    description: |-
+                      DisableSharedFallback prevents a tenant that has at least one pinned
+                      slot from falling back to shared (unpinned) slots when its pinned
+                      slots are cooled down or unavailable.
+                    type: boolean
+                  maxCooldown:
+                    description: |-
+                      MaxCooldown caps Retry-After headers so a hostile or buggy upstream
+                      cannot lock out a slot indefinitely (default 15m, range 1s..24h).
+                    maxLength: 32
+                    pattern: ^([0-9]+(\.[0-9]+)?(s|m|h))+$
+                    type: string
+                  maxFailoverAttempts:
+                    description: |-
+                      MaxFailoverAttempts bounds how many additional slots may be tried
+                      after a pre-commit cooldown trigger (default 2, max 4; 0 disables slot
+                      failover).
+                    format: int32
+                    maximum: 4
+                    minimum: 0
+                    type: integer
+                  maxFailoverBodyBytes:
+                    description: |-
+                      MaxFailoverBodyBytes caps request body buffering for pre-commit slot
+                      failover when not already buffered by AIGuardPolicy/ModelRouterPolicy
+                      (default 1048576 = 1 MiB, max 16777216 = 16 MiB).
+                    format: int64
+                    maximum: 16777216
+                    minimum: 0
+                    type: integer
+                  slots:
+                    description: |-
+                      Slots are evaluated in order (tenant-pinned slots first, then shared
+                      slots).
+                    items:
+                      description: CredentialSlotSpec defines one named credential
+                        entry in a pool.
+                      properties:
+                        cooldownOnStatus:
+                          description: |-
+                            CooldownOnStatus lists upstream HTTP statuses that place this slot in
+                            cooldown and trigger pre-commit failover (default [429]).
+                          items:
+                            format: int32
+                            maximum: 599
+                            minimum: 400
+                            type: integer
+                          maxItems: 8
+                          type: array
+                        disabled:
+                          description: Disabled skips this slot without deleting its
+                            configuration.
+                          type: boolean
+                        extraHeaders:
+                          description: |-
+                            ExtraHeaders are static (non-secret) headers injected whenever this
+                            slot is chosen (e.g. anthropic-version, x-goog-user-project).
+                          items:
+                            description: StaticHeaderValue is a non-secret header.
+                            properties:
+                              name:
+                                maxLength: 128
+                                minLength: 1
+                                type: string
+                              value:
+                                maxLength: 1024
+                                type: string
+                            required:
+                            - name
+                            - value
+                            type: object
+                          maxItems: 16
+                          type: array
+                        extraSecretHeaders:
+                          description: |-
+                            ExtraSecretHeaders are Secret-backed headers injected whenever this
+                            slot is chosen (e.g. an account or organization ID).
+                          items:
+                            description: |-
+                              AuthHeader injects a Secret-backed header on upstream requests. Values
+                              are never logged or reflected in status.
+                            properties:
+                              header:
+                                minLength: 1
+                                type: string
+                              prefix:
+                                type: string
+                              secretKeyRef:
+                                description: SecretKeyRef selects the header value.
+                                properties:
+                                  key:
+                                    maxLength: 253
+                                    type: string
+                                  name:
+                                    maxLength: 253
+                                    type: string
+                                type: object
+                            required:
+                            - header
+                            - secretKeyRef
+                            type: object
+                            x-kubernetes-validations:
+                            - message: secretKeyRef requires name and key
+                              rule: has(self.secretKeyRef.name) && size(self.secretKeyRef.name)
+                                > 0 && has(self.secretKeyRef.key) && size(self.secretKeyRef.key)
+                                > 0
+                          maxItems: 8
+                          type: array
+                        name:
+                          description: |-
+                            Name is the stable, bounded-cardinality identifier for metrics and
+                            headers.
+                          maxLength: 64
+                          pattern: ^[a-zA-Z0-9._-]{1,64}$
+                          type: string
+                        oauth2ClientCredentials:
+                          description: |-
+                            OAuth2ClientCredentials acquires access tokens with an RFC 6749
+                            client credentials grant (type OAuth2ClientCredentials).
+                          properties:
+                            audience:
+                              description: Audience is sent as the audience form parameter.
+                              maxLength: 512
+                              type: string
+                            authStyle:
+                              enum:
+                              - ClientSecretBasic
+                              - ClientSecretPost
+                              type: string
+                            clientID:
+                              maxLength: 256
+                              type: string
+                            clientIDSecretKeyRef:
+                              description: |-
+                                SecretKeySelector references a key of a Secret in the same namespace.
+                                Which fields are required depends on where it is used (see the CEL rules
+                                on AuthHeader, ExternalBackendTLS and TelemetrySpec): an empty selector
+                                is a valid "no auth" value for TelemetrySpec.authSecretRef, and
+                                caSecretRef.key defaults to "ca.crt".
+                              properties:
+                                key:
+                                  maxLength: 253
+                                  type: string
+                                name:
+                                  maxLength: 253
+                                  type: string
+                              type: object
+                            clientSecretRef:
+                              description: ClientSecretRef selects the client secret.
+                              properties:
+                                key:
+                                  maxLength: 253
+                                  type: string
+                                name:
+                                  maxLength: 253
+                                  type: string
+                              type: object
+                            header:
+                              maxLength: 128
+                              type: string
+                            prefix:
+                              maxLength: 64
+                              type: string
+                            refreshSkew:
+                              maxLength: 32
+                              pattern: ^([0-9]+(\.[0-9]+)?(s|m))+$
+                              type: string
+                            resource:
+                              description: Resource is sent as the RFC 8707 resource
+                                form parameter.
+                              maxLength: 512
+                              type: string
+                            scopes:
+                              items:
+                                type: string
+                              maxItems: 32
+                              type: array
+                            tls:
+                              description: ExternalBackendTLS configures upstream
+                                TLS verification.
+                              properties:
+                                caSecretRef:
+                                  description: CASecretRef selects a PEM CA bundle.
+                                  properties:
+                                    key:
+                                      maxLength: 253
+                                      type: string
+                                    name:
+                                      maxLength: 253
+                                      type: string
+                                  type: object
+                                insecureSkipVerify:
+                                  type: boolean
+                                serverName:
+                                  description: ServerName overrides SNI / certificate
+                                    verification name.
+                                  type: string
+                              type: object
+                              x-kubernetes-validations:
+                              - message: caSecretRef.name is required (key defaults
+                                  to ca.crt)
+                                rule: '!has(self.caSecretRef) || (has(self.caSecretRef.name)
+                                  && size(self.caSecretRef.name) > 0)'
+                            tokenURL:
+                              maxLength: 2048
+                              pattern: ^https?://\S+$
+                              type: string
+                          required:
+                          - clientSecretRef
+                          - tokenURL
+                          type: object
+                          x-kubernetes-validations:
+                          - message: clientID or clientIDSecretKeyRef is required
+                            rule: (has(self.clientID) && size(self.clientID) > 0)
+                              || has(self.clientIDSecretKeyRef)
+                        oauth2Refresh:
+                          description: |-
+                            OAuth2Refresh acquires access tokens with an RFC 6749 refresh token
+                            grant (type OAuth2Refresh).
+                          properties:
+                            authStyle:
+                              description: |-
+                                AuthStyle controls client authentication at TokenURL:
+                                ClientSecretBasic (default when clientSecretRef is set),
+                                ClientSecretPost, PublicClient.
+                              enum:
+                              - ClientSecretBasic
+                              - ClientSecretPost
+                              - PublicClient
+                              type: string
+                            clientID:
+                              description: ClientID literal (one of clientID / clientIDSecretKeyRef
+                                must be set).
+                              maxLength: 256
+                              type: string
+                            clientIDSecretKeyRef:
+                              description: |-
+                                SecretKeySelector references a key of a Secret in the same namespace.
+                                Which fields are required depends on where it is used (see the CEL rules
+                                on AuthHeader, ExternalBackendTLS and TelemetrySpec): an empty selector
+                                is a valid "no auth" value for TelemetrySpec.authSecretRef, and
+                                caSecretRef.key defaults to "ca.crt".
+                              properties:
+                                key:
+                                  maxLength: 253
+                                  type: string
+                                name:
+                                  maxLength: 253
+                                  type: string
+                              type: object
+                            clientSecretRef:
+                              description: ClientSecretRef is optional (omitted for
+                                public/PKCE OAuth clients).
+                              properties:
+                                key:
+                                  maxLength: 253
+                                  type: string
+                                name:
+                                  maxLength: 253
+                                  type: string
+                              type: object
+                            header:
+                              description: Header name for the acquired access token
+                                (default "Authorization").
+                              maxLength: 128
+                              type: string
+                            prefix:
+                              description: Prefix prepended to the acquired access
+                                token (default "Bearer ").
+                              maxLength: 64
+                              type: string
+                            refreshSkew:
+                              description: |-
+                                RefreshSkew refreshes tokens this long before expiry (default 60s,
+                                range 10s..15m).
+                              maxLength: 32
+                              pattern: ^([0-9]+(\.[0-9]+)?(s|m))+$
+                              type: string
+                            refreshTokenSecretKeyRef:
+                              description: |-
+                                RefreshTokenSecretKeyRef points to the Secret key containing the
+                                refresh token.
+                              properties:
+                                key:
+                                  maxLength: 253
+                                  type: string
+                                name:
+                                  maxLength: 253
+                                  type: string
+                              type: object
+                            scopes:
+                              description: Scopes are sent as a space-delimited scope
+                                on refresh requests.
+                              items:
+                                type: string
+                              maxItems: 32
+                              type: array
+                            tls:
+                              description: TLS configures verification for TokenURL.
+                              properties:
+                                caSecretRef:
+                                  description: CASecretRef selects a PEM CA bundle.
+                                  properties:
+                                    key:
+                                      maxLength: 253
+                                      type: string
+                                    name:
+                                      maxLength: 253
+                                      type: string
+                                  type: object
+                                insecureSkipVerify:
+                                  type: boolean
+                                serverName:
+                                  description: ServerName overrides SNI / certificate
+                                    verification name.
+                                  type: string
+                              type: object
+                              x-kubernetes-validations:
+                              - message: caSecretRef.name is required (key defaults
+                                  to ca.crt)
+                                rule: '!has(self.caSecretRef) || (has(self.caSecretRef.name)
+                                  && size(self.caSecretRef.name) > 0)'
+                            tokenURL:
+                              description: |-
+                                TokenURL is the RFC 6749 token endpoint (absolute http(s), no
+                                userinfo/fragment).
+                              maxLength: 2048
+                              pattern: ^https?://\S+$
+                              type: string
+                          required:
+                          - refreshTokenSecretKeyRef
+                          - tokenURL
+                          type: object
+                          x-kubernetes-validations:
+                          - message: clientID or clientIDSecretKeyRef is required
+                            rule: (has(self.clientID) && size(self.clientID) > 0)
+                              || has(self.clientIDSecretKeyRef)
+                          - message: PublicClient must not set clientSecretRef
+                            rule: '!has(self.authStyle) || self.authStyle != ''PublicClient''
+                              || !has(self.clientSecretRef)'
+                          - message: ClientSecretBasic and ClientSecretPost require
+                              clientSecretRef
+                            rule: '!has(self.authStyle) || self.authStyle == ''PublicClient''
+                              || has(self.clientSecretRef)'
+                        secretToken:
+                          description: |-
+                            SecretToken reads an access token that an external syncer keeps
+                            fresh in a Secret (type SecretToken).
+                          properties:
+                            accessTokenSecretKeyRef:
+                              description: |-
+                                AccessTokenSecretKeyRef selects the Secret key holding the bearer
+                                token.
+                              properties:
+                                key:
+                                  maxLength: 253
+                                  type: string
+                                name:
+                                  maxLength: 253
+                                  type: string
+                              type: object
+                            clockSkew:
+                              description: |-
+                                ClockSkew subtracts from expires_at when deciding expiry (default 30s,
+                                max 5m).
+                              maxLength: 32
+                              pattern: ^([0-9]+(\.[0-9]+)?(s|m))+$
+                              type: string
+                            expiresAtSecretKeyRef:
+                              description: |-
+                                ExpiresAtSecretKeyRef optionally points to a Secret key holding an RFC
+                                3339 timestamp or Unix epoch seconds. Expired tokens are treated as
+                                unavailable so the pool can fail over cleanly.
+                              properties:
+                                key:
+                                  maxLength: 253
+                                  type: string
+                                name:
+                                  maxLength: 253
+                                  type: string
+                              type: object
+                            header:
+                              description: Header name (default "Authorization").
+                              maxLength: 128
+                              type: string
+                            prefix:
+                              description: Prefix prepended to the token (default
+                                "Bearer ").
+                              maxLength: 64
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: accessTokenSecretKeyRef is required
+                            rule: has(self.accessTokenSecretKeyRef)
+                        staticHeader:
+                          description: StaticHeader injects a Secret-backed API key
+                            (type StaticHeader).
+                          properties:
+                            header:
+                              minLength: 1
+                              type: string
+                            prefix:
+                              type: string
+                            secretKeyRef:
+                              description: SecretKeyRef selects the header value.
+                              properties:
+                                key:
+                                  maxLength: 253
+                                  type: string
+                                name:
+                                  maxLength: 253
+                                  type: string
+                              type: object
+                          required:
+                          - header
+                          - secretKeyRef
+                          type: object
+                          x-kubernetes-validations:
+                          - message: secretKeyRef requires name and key
+                            rule: has(self.secretKeyRef.name) && size(self.secretKeyRef.name)
+                              > 0 && has(self.secretKeyRef.key) && size(self.secretKeyRef.key)
+                              > 0
+                        tenants:
+                          description: |-
+                            Tenants restricts this slot to matching canonical tenants (from
+                            AuthPolicy). Empty means a shared default slot available to any
+                            tenant.
+                          items:
+                            maxLength: 64
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                        tier:
+                          description: |-
+                            Tier is an optional operator hint (e.g. Subscription, BYOK, Local,
+                            Service).
+                          enum:
+                          - Subscription
+                          - BYOK
+                          - Local
+                          - Service
+                          type: string
+                        type:
+                          description: Type selects the credential acquisition mechanism.
+                          enum:
+                          - StaticHeader
+                          - OAuth2Refresh
+                          - OAuth2ClientCredentials
+                          - SecretToken
+                          type: string
+                      required:
+                      - name
+                      - type
+                      type: object
+                      x-kubernetes-validations:
+                      - message: credential slot must set exactly the block matching
+                          its type
+                        rule: (self.type == 'StaticHeader' && has(self.staticHeader)
+                          && !has(self.oauth2Refresh) && !has(self.oauth2ClientCredentials)
+                          && !has(self.secretToken)) || (self.type == 'OAuth2Refresh'
+                          && has(self.oauth2Refresh) && !has(self.staticHeader) &&
+                          !has(self.oauth2ClientCredentials) && !has(self.secretToken))
+                          || (self.type == 'OAuth2ClientCredentials' && has(self.oauth2ClientCredentials)
+                          && !has(self.staticHeader) && !has(self.oauth2Refresh) &&
+                          !has(self.secretToken)) || (self.type == 'SecretToken' &&
+                          has(self.secretToken) && !has(self.staticHeader) && !has(self.oauth2Refresh)
+                          && !has(self.oauth2ClientCredentials))
+                    maxItems: 32
+                    minItems: 1
+                    type: array
+                required:
+                - slots
+                type: object
+                x-kubernetes-validations:
+                - message: credential slot names must be unique
+                  rule: self.slots.all(a, self.slots.exists_one(b, b.name == a.name))
               endpoints:
                 items:
                   description: ExternalEndpoint is one off-cluster upstream.

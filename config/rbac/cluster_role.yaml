@@ -3,8 +3,12 @@
 # exon CRDs.
 #
 # Secrets: exon reads Secret *data* only via direct GETs of Secrets that are
-# explicitly referenced (TLS listeners, ExternalBackend auth/CA, ExonPolicy
-# MetricsAPI auth, AuthPolicy JWKS CA); the watch is metadata-only. To avoid any cluster-wide
+# explicitly referenced (TLS listeners, ExternalBackend auth headers, CA
+# bundles and credentialPool slots, ExonPolicy MetricsAPI auth, AuthPolicy
+# JWKS CA); the watch is metadata-only. Secret access is strictly read-only:
+# exon never creates, updates or patches Secrets (OAuth2 access tokens and
+# rotated refresh tokens live in memory only; rotating subscriptions use
+# SecretToken slots fed by an external syncer). To avoid any cluster-wide
 # Secret access when running with `--watch-namespace=<ns>`, delete the
 # `secrets` rule below and instead bind a namespaced Role in <ns>:
 #
@@ -35,10 +39,11 @@ rules:
     resources: ["gatewayclasses/status", "gateways/status", "httproutes/status"]
     verbs: ["update", "patch"]
   - apiGroups: ["exon.mordor-forge.io"]
-    resources: ["exonpolicies", "externalbackends", "authpolicies", "aiguardpolicies"]
+    resources: ["exonpolicies", "externalbackends", "authpolicies", "aiguardpolicies", "modelrouterpolicies"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["exon.mordor-forge.io"]
-    resources: ["exonpolicies/status", "externalbackends/status", "authpolicies/status", "aiguardpolicies/status"]
+    resources: ["exonpolicies/status", "externalbackends/status", "authpolicies/status", "aiguardpolicies/status",
+      "modelrouterpolicies/status"]
     verbs: ["update", "patch"]
   - apiGroups: [""]
     resources: ["services", "namespaces"]

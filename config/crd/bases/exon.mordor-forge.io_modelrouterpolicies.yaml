@@ -1,0 +1,453 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: modelrouterpolicies.exon.mordor-forge.io
+spec:
+  group: exon.mordor-forge.io
+  names:
+    categories:
+    - gateway-api
+    kind: ModelRouterPolicy
+    listKind: ModelRouterPolicyList
+    plural: modelrouterpolicies
+    shortNames:
+    - mrpol
+    - mr
+    singular: modelrouterpolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.targetRefs[0].name
+      name: TARGET
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Programmed")].status
+      name: PROGRAMMED
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ModelRouterPolicy routes JSON AI requests on an HTTPRoute by model to
+          ordered, optionally protocol-translated upstream targets.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ModelRouterPolicySpec turns an HTTPRoute (rule) into a model-routed,
+              multi-provider AI gateway.
+            properties:
+              emitRoutingHeaders:
+                description: |-
+                  EmitRoutingHeaders adds X-Exon-Provider, X-Exon-Model,
+                  X-Exon-Credential-Slot (and X-Exon-Cache-Read-Tokens /
+                  X-Exon-Cache-Write-Tokens on non-streaming responses). Default true.
+                type: boolean
+              failoverOnStatus:
+                description: |-
+                  FailoverOnStatus lists upstream HTTP statuses that trigger pre-commit
+                  target failover (default [429, 502, 503, 504]).
+                items:
+                  format: int32
+                  maximum: 599
+                  minimum: 400
+                  type: integer
+                maxItems: 12
+                type: array
+              maxInspectBodyBytes:
+                description: |-
+                  MaxInspectBodyBytes bounds JSON buffering for model extraction and
+                  translation (default 1048576 = 1 MiB, max 16 MiB). A smaller
+                  AIGuardPolicy maxRequestBodyBytes takes precedence.
+                format: int64
+                maximum: 16777216
+                minimum: 1024
+                type: integer
+              maxTargetFailovers:
+                description: |-
+                  MaxTargetFailovers bounds how many fallback targets may be tried after
+                  a pre-commit failure on the primary target (default 2, max 4; 0
+                  disables failover).
+                format: int32
+                maximum: 4
+                minimum: 0
+                type: integer
+              modelsEndpoint:
+                description: |-
+                  ModelsEndpoint controls the synthesized OpenAI-compatible GET
+                  /v1/models catalog.
+                properties:
+                  enabled:
+                    description: Enabled serves the synthesized /v1/models JSON catalog
+                      (default true).
+                    type: boolean
+                  path:
+                    description: |-
+                      Path served relative to the matched HTTPRoute path (default
+                      "/v1/models").
+                    maxLength: 256
+                    pattern: ^/\S*$
+                    type: string
+                type: object
+              passThroughUnmatchedPaths:
+                description: |-
+                  PassThroughUnmatchedPaths forwards non-write requests that do not
+                  match the models endpoint to the HTTPRoute's static backendRefs
+                  instead of returning 404. Default false (fail closed).
+                type: boolean
+              routes:
+                description: |-
+                  Routes map incoming JSON model values to ordered upstream targets.
+                  Precedence: exact > longest prefix wildcard (trailing *) > default.
+                items:
+                  description: ModelRouteRuleSpec maps incoming models to ordered
+                    upstream targets.
+                  properties:
+                    advertisedModels:
+                      description: |-
+                        AdvertisedModels lists model IDs published in GET /v1/models for this
+                        rule. Defaults to [match.model] when match.model is an exact model ID.
+                      items:
+                        description: AdvertisedModelSpec is one model ID published
+                          in GET /v1/models.
+                        properties:
+                          id:
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                          ownedBy:
+                            description: |-
+                              OwnedBy populates OpenAI's owned_by field (defaults to
+                              targets[0].provider).
+                            maxLength: 64
+                            type: string
+                        required:
+                        - id
+                        type: object
+                      maxItems: 64
+                      type: array
+                    match:
+                      description: Match selects which incoming model/tenant/path
+                        requests use this rule.
+                      properties:
+                        default:
+                          description: |-
+                            Default matches requests whose model did not match a more specific
+                            rule (or requests omitting model).
+                          type: boolean
+                        model:
+                          description: |-
+                            Model matches an exact string or a trailing * prefix wildcard (e.g.
+                            "deepseek/*"). Mutually exclusive with Default=true.
+                          maxLength: 256
+                          type: string
+                        paths:
+                          description: |-
+                            Paths optionally restricts this rule to incoming path suffixes (e.g.
+                            ["/v1/chat/completions", "/v1/embeddings"]). Empty matches any path.
+                          items:
+                            maxLength: 256
+                            minLength: 1
+                            type: string
+                          maxItems: 16
+                          type: array
+                        tenants:
+                          description: |-
+                            Tenants restricts this route rule to listed canonical tenants (empty =
+                            all).
+                          items:
+                            maxLength: 64
+                            minLength: 1
+                            type: string
+                          maxItems: 64
+                          type: array
+                      type: object
+                      x-kubernetes-validations:
+                      - message: 'exactly one of model or default: true must be set'
+                        rule: (has(self.model) && size(self.model) > 0) != (has(self.default)
+                          && self.default)
+                    name:
+                      description: Name is the bounded-cardinality label of this model
+                        route.
+                      maxLength: 64
+                      pattern: ^[a-zA-Z0-9._:/-]{1,64}$
+                      type: string
+                    targets:
+                      description: |-
+                        Targets are ordered candidate upstreams (index 0 is primary, 1..N are
+                        fallbacks).
+                      items:
+                        description: ModelTargetSpec is one ordered candidate upstream
+                          of a model route.
+                        properties:
+                          backendRef:
+                            description: BackendRef selects a Kubernetes Service or
+                              exon ExternalBackend.
+                            properties:
+                              group:
+                                description: Group is "" (core Service) or "exon.mordor-forge.io"
+                                  (ExternalBackend).
+                                maxLength: 253
+                                type: string
+                              kind:
+                                description: Kind is Service or ExternalBackend.
+                                enum:
+                                - Service
+                                - ExternalBackend
+                                type: string
+                              name:
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              namespace:
+                                description: |-
+                                  Namespace optionally references another namespace (requires a
+                                  ReferenceGrant).
+                                maxLength: 63
+                                type: string
+                              port:
+                                description: Port is required when Kind is Service.
+                                format: int32
+                                maximum: 65535
+                                minimum: 1
+                                type: integer
+                            required:
+                            - kind
+                            - name
+                            type: object
+                            x-kubernetes-validations:
+                            - message: port is required when kind is Service
+                              rule: self.kind != 'Service' || has(self.port)
+                            - message: ExternalBackend requires group exon.mordor-forge.io
+                              rule: self.kind != 'ExternalBackend' || (has(self.group)
+                                && self.group == 'exon.mordor-forge.io')
+                            - message: Service requires the core group
+                              rule: self.kind != 'Service' || !has(self.group) ||
+                                size(self.group) == 0
+                          defaultMaxTokens:
+                            description: |-
+                              DefaultMaxTokens sets Anthropic's required max_tokens during
+                              OpenAIChatToAnthropic when the caller omitted both max_tokens and
+                              max_completion_tokens (default 4096).
+                            format: int32
+                            maximum: 1000000
+                            minimum: 1
+                            type: integer
+                          extraHeaders:
+                            description: |-
+                              ExtraHeaders are static headers added when forwarding to this target
+                              (e.g. anthropic-version: 2023-06-01).
+                            items:
+                              description: StaticHeaderValue is a non-secret header.
+                              properties:
+                                name:
+                                  maxLength: 128
+                                  minLength: 1
+                                  type: string
+                                value:
+                                  maxLength: 1024
+                                  type: string
+                              required:
+                              - name
+                              - value
+                              type: object
+                            maxItems: 16
+                            type: array
+                          hostOverride:
+                            description: |-
+                              HostOverride overrides the upstream HTTP Host header. When omitted on
+                              an ExternalBackend with a single endpoint it defaults to that
+                              endpoint's host (or tls.serverName when set).
+                            maxLength: 253
+                            type: string
+                          pathOverride:
+                            description: |-
+                              PathOverride overrides the upstream request path (e.g. "/v1/messages"
+                              or "/v1beta/openai/chat/completions"). Supports a "{model}"
+                              placeholder for Gemini URLs.
+                            maxLength: 512
+                            pattern: ^/\S*$
+                            type: string
+                          protocol:
+                            default: Passthrough
+                            description: |-
+                              Protocol selects request/response handling:
+                                - Passthrough (default): preserve the body verbatim, rewriting only
+                                  model if set.
+                                - OpenAIChatToAnthropic: OpenAI chat completions <-> Anthropic messages.
+                                - AnthropicToOpenAIChat: Anthropic messages <-> OpenAI chat completions.
+                                - OpenAIChatToGemini: OpenAI chat completions <-> Gemini generateContent.
+                                - OpenAIEmbeddingsToGemini: OpenAI embeddings <-> Gemini embedContent.
+                            enum:
+                            - Passthrough
+                            - OpenAIChatToAnthropic
+                            - AnthropicToOpenAIChat
+                            - OpenAIChatToGemini
+                            - OpenAIEmbeddingsToGemini
+                            type: string
+                          provider:
+                            description: |-
+                              Provider is the bounded-cardinality provider label (e.g. "deepseek",
+                              "google", "anthropic", "openai", "local").
+                            pattern: ^[a-zA-Z0-9._-]{1,64}$
+                            type: string
+                          rewriteModel:
+                            description: |-
+                              RewriteModel replaces the JSON model field sent upstream. "$1" is
+                              replaced by the part matched by a trailing-* model wildcard (match
+                              "deepseek/*" + rewriteModel "$1" sends "deepseek-flash" for
+                              "deepseek/deepseek-flash").
+                            maxLength: 256
+                            type: string
+                        required:
+                        - backendRef
+                        - provider
+                        type: object
+                      maxItems: 8
+                      minItems: 1
+                      type: array
+                  required:
+                  - match
+                  - name
+                  - targets
+                  type: object
+                maxItems: 128
+                minItems: 1
+                type: array
+              targetRefs:
+                description: |-
+                  TargetRefs attach this policy to HTTPRoutes (optionally one named
+                  rule).
+                items:
+                  description: |-
+                    ModelRouterTargetReference attaches a ModelRouterPolicy to an HTTPRoute
+                    (optionally one named rule) in the policy's namespace.
+                  properties:
+                    group:
+                      description: Group of the target (gateway.networking.k8s.io).
+                      enum:
+                      - gateway.networking.k8s.io
+                      type: string
+                    kind:
+                      description: Kind of the target.
+                      enum:
+                      - HTTPRoute
+                      type: string
+                    name:
+                      description: Name of the target.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    sectionName:
+                      description: SectionName optionally selects a named HTTPRoute
+                        rule.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                  required:
+                  - group
+                  - kind
+                  - name
+                  type: object
+                maxItems: 16
+                minItems: 1
+                type: array
+            required:
+            - routes
+            - targetRefs
+            type: object
+            x-kubernetes-validations:
+            - message: route names must be unique
+              rule: self.routes.all(a, self.routes.exists_one(b, b.name == a.name))
+          status:
+            description: ModelRouterPolicyStatus reports attachment state.
+            properties:
+              conditions:
+                description: 'Conditions: Accepted, Programmed, ResolvedRefs.'
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
