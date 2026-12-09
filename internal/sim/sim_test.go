@@ -531,3 +531,68 @@ func TestBenchGatesSubset(t *testing.T) {
 		}
 	}
 }
+
+// Every observation carries the attempt's drawn t_on = T_on*U[0.8,1.2]
+// (canonical DES); only re-dispatches are delayed by it (first_try_free).
+func TestTOnReportedOnEveryAttempt(t *testing.T) {
+	r := regime(t, "R3")
+	rec := newRecorder()
+	Run(&r.Work, rec, 3)
+	tOn := r.Work.Phases[0].TOn
+	for i, ev := range rec.events {
+		if !ev.HasTOn || ev.TOn < 0.8*tOn-1e-12 || ev.TOn > 1.2*tOn+1e-12 {
+			t.Fatalf("event %d (attempt %d): HasTOn=%v TOn=%v, want in [%.4f, %.4f]",
+				i, ev.Attempt, ev.HasTOn, ev.TOn, 0.8*tOn, 1.2*tOn)
+		}
+	}
+	// NoReset never re-dispatches, so the first attempt starts on arrival:
+	// latency equals queueing plus service, never t_on.
+	if len(rec.events) == 0 || rec.events[0].Attempt != 0 {
+		t.Fatal("expected first-attempt observations")
+	}
+}
+
+// The rolling utilization window records (time, busyAdded) on completions
+// (s_work) and on aborts (worker_end - exec_start if started, else
+// gamma*s_work), and rho_obs = min(0.95, sum / (K*max(t - t_oldest, 1e-4))).
+func TestRhoWindowCountsAbortedWork(t *testing.T) {
+	w := &Workload{K: 2, Phases: []Phase{{Gamma: 0.5}}}
+	s := &simulator{w: w, srv: make([]server, 1), marks: make([]workMark, RhoWindow), mHead: -1}
+	if _, ok := s.rhoObs(); ok {
+		t.Fatal("rho_obs defined before any event")
+	}
+	req := &request{phase: &w.Phases[0]}
+
+	// Started attempt: started at 0, s_work 1, aborted at 0.4 with gamma
+	// 0.5 -> replica busy until 0.4 + 0.5*0.6 = 0.7 -> busyAdded 0.7.
+	started := &attempt{req: req, svc: 1, started: true, startAt: 0}
+	s.srv[0] = server{busy: true, cur: started, end: 1}
+	s.now = 0.4
+	s.cancel(started)
+	if got := s.marks[s.mHead].busy; math.Abs(got-0.7) > 1e-12 {
+		t.Fatalf("started abort busyAdded = %v, want 0.7", got)
+	}
+	// Single event: dt floors at 1e-4 and rho clamps at 0.95.
+	if rho, _ := s.rhoObs(); rho != 0.95 {
+		t.Fatalf("single-event rho_obs = %v, want 0.95", rho)
+	}
+	// Queued attempt: never started, s_work 2 -> ghost of gamma*2 = 1.
+	s.now = 10.4
+	s.cancel(&attempt{req: req, svc: 2})
+	if got := s.marks[s.mHead].busy; math.Abs(got-1) > 1e-12 {
+		t.Fatalf("queued abort busyAdded = %v, want 1", got)
+	}
+	// Completion adds s_work: (0.7 + 1 + 0.3) / (2 * (10.4 - 0.4)) = 0.1.
+	s.markWork(0.3)
+	if rho, _ := s.rhoObs(); math.Abs(rho-0.1) > 1e-12 {
+		t.Fatalf("rho_obs = %v, want 0.1", rho)
+	}
+	// The window keeps only the last RhoWindow events.
+	for i := 0; i < RhoWindow; i++ {
+		s.now = 20 + float64(i)
+		s.markWork(0.02)
+	}
+	if want := 0.02 * RhoWindow; math.Abs(s.markSum-want) > 1e-9 || s.mCount != RhoWindow {
+		t.Fatalf("window sum %v count %d, want %v %d", s.markSum, s.mCount, want, RhoWindow)
+	}
+}

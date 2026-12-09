@@ -114,7 +114,8 @@ func (w *Workload) NReq() int {
 	return n
 }
 
-// RhoWindow is the number of completions in the rolling utilization window.
+// RhoWindow is the number of events (completions and aborts) in the
+// rolling utilization window.
 const RhoWindow = 100
 
 // Result aggregates one (workload, policy, seed) run.
@@ -296,8 +297,6 @@ type request struct {
 	arrival  float64
 	done     bool
 	attempts int
-	lastTOn  float64
-	hasTOn   bool
 }
 
 type attempt struct {
@@ -308,9 +307,11 @@ type attempt struct {
 	svc       float64 // s_work
 	ok        bool
 	started   bool
-	cancelled bool // aborted; remaining is leak work
+	startAt   float64 // execution start on its replica (valid when started)
+	cancelled bool    // aborted; remaining is leak work
 	finished  bool
 	timerVer  uint64
+	tOn       float64 // drawn rebind overhead, reported on every Observe
 }
 
 type server struct {
@@ -322,7 +323,10 @@ type server struct {
 	ghost bool // current work is leaked work of a cancelled attempt
 }
 
-type completionMark struct{ t, busy float64 }
+// workMark is one rolling-window event: its time and the server work it
+// added (s_work for a completion; for an abort, the work it occupies its
+// replica for including leak, or gamma*s_work if it never started).
+type workMark struct{ t, busy float64 }
 
 type simulator struct {
 	w      *Workload
@@ -342,11 +346,11 @@ type simulator struct {
 	lat        []float64
 	reqs       []*request
 
-	// Rolling utilization over the last RhoWindow completions (ring of
-	// RhoWindow+1 marks; mark 0 is the run start).
-	marks  []completionMark
-	mHead  int
-	mCount int
+	// Rolling utilization over the last RhoWindow events.
+	marks   []workMark
+	mHead   int
+	mCount  int
+	markSum float64
 
 	// Brownout windows, generated lazily in time order from their own
 	// CRN stream so every policy sees the same outages.
@@ -379,8 +383,8 @@ func (s *simulator) advance(t float64) {
 func Run(w *Workload, p Policy, seed uint64) Result {
 	s := &simulator{w: w, p: p, seed: seed, srv: make([]server, w.K)}
 	s.res.K = w.K
-	s.marks = make([]completionMark, RhoWindow+1)
-	s.mCount = 1 // run-start anchor (0, 0)
+	s.marks = make([]workMark, RhoWindow)
+	s.mHead = -1
 	if w.Brownout != nil {
 		s.boRng = NewRand(mix(seed, 0, streamBrownout))
 		s.boNext = s.boRng.Exp(1 / w.Brownout.Rate)
@@ -494,10 +498,12 @@ func (s *simulator) startAttempt(r *request) {
 		svc = ph.Ts.Sample(rng)
 	}
 	a := &attempt{req: r, idx: idx, replica: rep, svc: svc, ok: ok}
+	// Every attempt draws t_on and reports it to the policy (canonical
+	// DES); only re-dispatches pay it as delay (first_try_free).
+	a.tOn = ph.TOn * (0.8 + 0.4*uTOn)
 	delay := 0.0
-	if idx > 0 { // first_try_free: only re-dispatches pay T_on
-		delay = ph.TOn * (0.8 + 0.4*uTOn)
-		r.lastTOn, r.hasTOn = delay, true
+	if idx > 0 {
+		delay = a.tOn
 	}
 	a.dispatch = s.now + delay
 	if delay > 0 {
@@ -544,7 +550,7 @@ func (s *simulator) startNext(i int) {
 				continue
 			}
 		}
-		a.started = true
+		a.started, a.startAt = true, s.now
 		sv.busy, sv.cur, sv.ghost = true, a, ghost
 		sv.end = s.now + work
 		sv.ver++
@@ -572,7 +578,7 @@ func (s *simulator) serviceEnd(i int, ver uint64) {
 func (s *simulator) complete(a *attempt) {
 	a.finished = true
 	r := a.req
-	s.markCompletion()
+	s.markWork(a.svc)
 	oc := Err
 	if a.ok {
 		oc = Ok
@@ -590,24 +596,28 @@ func (s *simulator) complete(a *attempt) {
 	}
 }
 
-// markCompletion records (now, busy integral) for the rolling window.
-func (s *simulator) markCompletion() {
+// markWork records (now, busyAdded) in the rolling window of the last
+// RhoWindow events.
+func (s *simulator) markWork(busy float64) {
 	s.mHead = (s.mHead + 1) % len(s.marks)
-	s.marks[s.mHead] = completionMark{s.now, s.busyTotal}
-	if s.mCount < len(s.marks) {
+	if s.mCount == len(s.marks) {
+		s.markSum -= s.marks[s.mHead].busy
+	} else {
 		s.mCount++
 	}
+	s.marks[s.mHead] = workMark{s.now, busy}
+	s.markSum += busy
 }
 
-// rhoObs is min(0.95, busy / (K * dt)) over the last RhoWindow completions
-// (or since the run start while fewer have happened).
+// rhoObs is min(0.95, sum(busyAdded) / (K * max(t_now - t_oldest, 1e-4)))
+// over the rolling window; false before the first event.
 func (s *simulator) rhoObs() (float64, bool) {
-	oldest := s.marks[(s.mHead-(s.mCount-1)+len(s.marks))%len(s.marks)]
-	dt := s.now - oldest.t
-	if dt <= 0 {
+	if s.mCount == 0 {
 		return 0, false
 	}
-	return min(0.95, (s.busyTotal-oldest.busy)/(float64(s.w.K)*dt)), true
+	oldest := s.marks[(s.mHead-(s.mCount-1)+len(s.marks))%len(s.marks)]
+	dt := max(s.now-oldest.t, 1e-4)
+	return min(0.95, s.markSum/(float64(s.w.K)*dt)), true
 }
 
 func (s *simulator) observe(a *attempt, oc Outcome, elapsed float64) {
@@ -617,9 +627,7 @@ func (s *simulator) observe(a *attempt, oc Outcome, elapsed float64) {
 		}
 	}
 	ev := AttemptEvent{Now: s.now, Replica: a.replica, Attempt: a.idx, Outcome: oc, Elapsed: elapsed}
-	if a.idx > 0 && a.req.hasTOn {
-		ev.HasTOn, ev.TOn = true, a.req.lastTOn
-	}
+	ev.HasTOn, ev.TOn = true, a.tOn
 	s.p.Observe(ev)
 }
 
@@ -629,7 +637,9 @@ func (s *simulator) observe(a *attempt, oc Outcome, elapsed float64) {
 func (s *simulator) cancel(a *attempt) {
 	a.cancelled = true
 	s.res.Aborts++
+	gamma := a.req.phase.Gamma
 	if !a.started {
+		s.markWork(gamma * a.svc) // becomes a ghost job when dequeued
 		return
 	}
 	sv := &s.srv[a.replica]
@@ -638,7 +648,8 @@ func (s *simulator) cancel(a *attempt) {
 	}
 	remaining := sv.end - s.now
 	sv.ghost = true
-	sv.end = s.now + a.req.phase.Gamma*remaining
+	sv.end = s.now + gamma*remaining
+	s.markWork(sv.end - a.startAt) // worker_end - exec_start
 	sv.ver++
 	s.push(&event{t: sv.end, kind: evServiceEnd, srv: a.replica, ver: sv.ver})
 }
