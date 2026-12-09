@@ -1,6 +1,8 @@
 package aimodel
 
 import (
+	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -246,5 +248,36 @@ func TestRewriteAndWildcardInTranslatedRequest(t *testing.T) {
 	}
 	if strings.Contains(string(req.Body), "anthropic/sonnet") {
 		t.Errorf("public model leaked upstream: %s", req.Body)
+	}
+}
+
+func TestBuildRequestFoldsKeysAndCapsDefaultMax(t *testing.T) {
+	tg := mustTarget(OpenAIChatToAnthropic)
+	maxOf := func(req *UpstreamRequest) string {
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(req.Body, &m); err != nil {
+			t.Fatal(err)
+		}
+		return string(m["max_tokens"])
+	}
+	msgs := `"messages":[{"role":"user","content":"x"}]`
+	req, err := BuildRequestWith(tg, []byte(`{"Max_Tokens":5,`+msgs+`}`), "m", "", RequestOptions{})
+	if err != nil || maxOf(req) != "5" {
+		t.Fatalf("folded max_tokens: %v %s", err, req.Body)
+	}
+	req, err = BuildRequestWith(tg, []byte(`{`+msgs+`}`), "m", "", RequestOptions{MaxOutputTokens: 256})
+	if err != nil || maxOf(req) != "256" {
+		t.Fatalf("capped default: %v %s", err, req.Body)
+	}
+	req, err = BuildRequestWith(tg, []byte(`{`+msgs+`}`), "m", "", RequestOptions{MaxOutputTokens: 1 << 20})
+	if err != nil || maxOf(req) != strconv.Itoa(DefaultMaxTokens) {
+		t.Fatalf("cap above default: %v %s", err, req.Body)
+	}
+	gem, err := BuildRequest(mustTarget(OpenAIChatToGemini), []byte(`{"MAX_TOKENS":7,`+msgs+`}`), "m", "")
+	if err != nil || !strings.Contains(string(gem.Body), `"maxOutputTokens":7`) {
+		t.Fatalf("gemini folded max_tokens: %v %s", err, gem.Body)
+	}
+	if _, err := BuildRequest(tg, []byte(`{"max_tokens":1,"Max_Tokens":2,`+msgs+`}`), "m", ""); err == nil {
+		t.Fatal("folded duplicate keys accepted")
 	}
 }

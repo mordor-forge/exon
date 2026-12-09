@@ -49,10 +49,23 @@ const (
 	anthropicVersion      = "2023-06-01"
 )
 
-// BuildRequest builds the upstream request for target t from the client
-// body (already clamped by AIGuardPolicy). publicModel is the requested
-// model and capture its wildcard capture.
+// RequestOptions carries request-scoped limits into BuildRequestWith.
+type RequestOptions struct {
+	// MaxOutputTokens is the effective AIGuardPolicy output-token cap of
+	// the request (0 = none). A translation that injects a default output
+	// limit never injects more than this.
+	MaxOutputTokens int64
+}
+
+// BuildRequest is BuildRequestWith without request-scoped limits.
 func BuildRequest(t *Target, body []byte, publicModel, capture string) (*UpstreamRequest, error) {
+	return BuildRequestWith(t, body, publicModel, capture, RequestOptions{})
+}
+
+// BuildRequestWith builds the upstream request for target t from the
+// client body (already clamped by AIGuardPolicy). publicModel is the
+// requested model and capture its wildcard capture.
+func BuildRequestWith(t *Target, body []byte, publicModel, capture string, opts RequestOptions) (*UpstreamRequest, error) {
 	upstream := t.UpstreamModel(publicModel, capture)
 	switch t.Protocol {
 	case Passthrough:
@@ -69,7 +82,11 @@ func BuildRequest(t *Target, body []byte, publicModel, capture string) (*Upstrea
 	req := &UpstreamRequest{Stream: stream, ReplaceQuery: true, SetHeaders: []Header{jsonCT}}
 	switch t.Protocol {
 	case OpenAIChatToAnthropic:
-		req.Body, err = openAIToAnthropicRequest(fields, upstream, t.DefaultMaxTokens)
+		defMax := t.DefaultMaxTokens
+		if c := opts.MaxOutputTokens; c > 0 && c < int64(defMax) {
+			defMax = int(c)
+		}
+		req.Body, err = openAIToAnthropicRequest(fields, upstream, defMax)
 		req.Path = anthropicMessagesPath
 		req.SetHeaders = append(req.SetHeaders, Header{Name: "anthropic-version", Value: anthropicVersion})
 	case AnthropicToOpenAIChat:
@@ -156,11 +173,18 @@ func geminiPath(model, method string) (string, error) {
 	return geminiModelsPrefix + m + ":" + method, nil
 }
 
-// decodeObject parses a JSON object body into its members.
+// decodeObject parses a JSON object body into its members, keyed by
+// foldKey so that every field AIGuardPolicy governs case-insensitively
+// (e.g. "Max_Tokens") is also the one translated. Keys that collide under
+// folding are rejected, exactly as AIGuardPolicy rejects them.
 func decodeObject(body []byte) (map[string]json.RawMessage, error) {
-	var m map[string]json.RawMessage
-	if !isJSONObject(body) || json.Unmarshal(body, &m) != nil || m == nil {
+	members, _, err := scanObject(body)
+	if err != nil {
 		return nil, badRequest("invalid_json", ErrInvalidJSON.Error())
+	}
+	m := make(map[string]json.RawMessage, len(members))
+	for _, mb := range members {
+		m[foldKey(mb.key)] = json.RawMessage(body[mb.start:mb.end])
 	}
 	return m, nil
 }

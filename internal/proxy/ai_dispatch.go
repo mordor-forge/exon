@@ -43,6 +43,9 @@ type aiState struct {
 	upstreamModel string
 	hasNext       bool // another target may be tried after this one
 
+	// maxOutput is the effective AIGuardPolicy output-token cap (0 = none).
+	maxOutput int64
+
 	translateErr bool // the upstream response could not be translated
 	created      int64
 }
@@ -297,6 +300,9 @@ func (h *Handler) serveModelRequest(w http.ResponseWriter, st *requestState) obs
 			return st.outcome
 		}
 		defer release()
+		if eff := rule.Guard.Config().For(st.tenant); eff != nil && eff.LLM != nil {
+			ai.maxOutput = eff.LLM.MaxOutputTokens
+		}
 		if gr.Body != gin.Body {
 			if body, err = io.ReadAll(gr.Body); err != nil {
 				writeAIError(w, http.StatusBadRequest, "invalid_request", "request body could not be read", 0)
@@ -340,7 +346,7 @@ func (h *Handler) dispatchModel(w http.ResponseWriter, st *requestState, body []
 	n := min(len(targets), 1+ai.cfg.MaxTargetFailovers)
 	for i := range n {
 		t := targets[i]
-		up, err := aimodel.BuildRequest(t, body, ai.public, ai.capture)
+		up, err := aimodel.BuildRequestWith(t, body, ai.public, ai.capture, aimodel.RequestOptions{MaxOutputTokens: ai.maxOutput})
 		if err != nil {
 			st.modelDecision(t.Provider, observability.RouteTranslateError)
 			var re *aimodel.RequestError
