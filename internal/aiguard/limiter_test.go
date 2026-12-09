@@ -165,3 +165,20 @@ func TestRegistryPreservesLimiter(t *testing.T) {
 		t.Fatal("retain did not drop")
 	}
 }
+
+// A caller whose context is already done is reported as cancelled, never
+// as queue_full (maxQueue 0, full limiter) or queue_timeout.
+func TestLimiterCancelledBeforeQueueFull(t *testing.T) {
+	l := newLimiter(1, 0)
+	if err := l.acquire(context.Background(), time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := l.acquire(ctx, time.Now().Add(time.Second)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	if err := l.acquire(context.Background(), time.Now().Add(time.Second)); !errors.Is(err, errQueueFull) {
+		t.Fatalf("live caller: got %v, want errQueueFull", err)
+	}
+}

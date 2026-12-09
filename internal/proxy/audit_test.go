@@ -373,6 +373,19 @@ func TestTokenExpiryAbortsAndBoundsStreams(t *testing.T) {
 	eventually(t, 2*time.Second, func() bool { return gate.InFlight() == 1 }, "stalled stream in flight")
 	eventually(t, time.Until(exp)+3*time.Second, func() bool { return gate.InFlight() == 0 },
 		"slot released after the token expired despite a stalled client")
+	// Neither cut stream may be reported as a successful request.
+	rm := s.metrics.Route("test", "r", "a")
+	count := func(o observability.RequestOutcome) uint64 {
+		return rm.RequestCount(o, false) + rm.RequestCount(o, true)
+	}
+	// (The stalled one may end as an abort: the failed write closes the
+	// connection, which cancels the client context.)
+	eventually(t, 2*time.Second, func() bool {
+		return count(observability.ReqOk)+count(observability.ReqDenied)+count(observability.ReqAbort) == 2
+	}, "both streams recorded")
+	if n := count(observability.ReqOk); n != 0 {
+		t.Fatalf("%d expired streams counted as ok", n)
+	}
 }
 
 // H8: per-tenant maxInFlight end to end, slot release when a client drops
@@ -490,4 +503,37 @@ func grepLines(s, sub string) string {
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// Absolute-form, authority-form (CONNECT), opaque targets and a RawPath
+// that EscapedPath discards must neither panic the handler nor slip an
+// encoded separator past the path check.
+func TestRequestTargetForms(t *testing.T) {
+	obs := &observer{}
+	_, ep := h1Upstream(t, obs)
+	pool := &router.BackendPool{ID: "p", Endpoints: []router.Endpoint{ep}}
+	s := newStack(t, guardedIR(pool, gRule{name: "root", prefix: "/"}))
+	addr := s.server.HTTPAddr()
+	host := "Host: gateway.example.internal\r\nConnection: close\r\n\r\n"
+	for _, tc := range []struct {
+		name, req string
+		want      int
+	}{
+		{"absolute-form empty path", "GET http://gateway.example.internal HTTP/1.1\r\n" + host, 200},
+		{"connect authority-form", "CONNECT gateway.example.internal:443 HTTP/1.1\r\n" + host, 400},
+		{"opaque", "GET http:mcp/a/tools HTTP/1.1\r\n" + host, 400},
+		{"invalid RawPath with %2f", "GET /mcp/b/x%2fy{z} HTTP/1.1\r\n" + host, 400},
+		{"invalid RawPath with %5C", "GET /mcp/b/x%5Cy{z} HTTP/1.1\r\n" + host, 400},
+	} {
+		resp := rawRequest(t, addr, tc.req) // a handler panic closes the connection: ReadResponse fails
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s: %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+	}
+	if n := obs.calls.Load(); n != 1 {
+		t.Fatalf("upstream calls %d, want 1 (only the absolute-form request)", n)
+	}
+	if h, _ := obs.last(); h == nil {
+		t.Fatal("absolute-form request not forwarded")
+	}
 }

@@ -767,6 +767,7 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 			return
 		}
 		if _, err := w.Write(prefix); err != nil {
+			st.truncated = true // client gone or write deadline (token expiry) hit
 			return
 		}
 		if flush {
@@ -783,6 +784,7 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 				return
 			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
+				st.truncated = true // client gone or write deadline (token expiry) hit
 				return
 			}
 			if flush {

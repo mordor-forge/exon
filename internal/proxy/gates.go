@@ -211,12 +211,17 @@ func (st *requestState) bodyTooLarge() bool {
 	return st.bodyWatch != nil && aiguard.BodyTooLarge(st.bodyWatch.Err())
 }
 
-// normalizedPath reports whether the request target is in canonical form:
-// absolute, without empty, "." or ".." segments (raw or percent-encoded),
-// encoded slashes or backslashes, backslashes or NULs. Matching, policy
-// attachment and the upstream must all see the same path, and exon never
-// rewrites a path silently, so anything else is refused before routing.
+// normalizedPath reports whether the request target is in canonical
+// origin form: an absolute path without empty, "." or ".." segments (raw or
+// percent-encoded), encoded slashes or backslashes, backslashes or NULs.
+// Matching, policy attachment and the upstream must all see the same path,
+// and exon never rewrites a path silently, so anything else (including
+// opaque and CONNECT authority-form targets) is refused before routing. An
+// absolute-form target with an empty path is "/".
 func normalizedPath(r *http.Request) bool {
+	if r.URL == nil || r.URL.Opaque != "" || r.Method == http.MethodConnect {
+		return false
+	}
 	p := r.URL.Path
 	if p == "" {
 		p = "/"
@@ -225,14 +230,24 @@ func normalizedPath(r *http.Request) bool {
 		return false
 	}
 	raw := r.URL.EscapedPath()
-	if len(raw) >= 3 {
-		lr := strings.ToLower(raw)
+	if raw == "" {
+		raw = "/"
+	}
+	// The decoded path covers %2e%2e. The escaped forms cover what the
+	// upstream may receive: EscapedPath ignores a RawPath that is not a
+	// valid encoding of Path (e.g. "/x%2fy{z}"), so RawPath is checked too.
+	encoded := []string{raw}
+	if rp := r.URL.RawPath; rp != "" && rp != raw {
+		encoded = append(encoded, rp)
+	}
+	for _, e := range encoded {
+		lr := strings.ToLower(e)
 		if strings.Contains(lr, "%2f") || strings.Contains(lr, "%5c") || strings.Contains(lr, "%00") {
 			return false
 		}
 	}
-	for _, s := range []string{p, raw} {
-		if strings.Contains(s, "//") {
+	for _, s := range append(encoded, p) {
+		if len(s) == 0 || s[0] != '/' || strings.Contains(s, "//") {
 			return false
 		}
 		for seg := range strings.SplitSeq(s[1:], "/") {
@@ -241,8 +256,6 @@ func normalizedPath(r *http.Request) bool {
 			}
 		}
 	}
-	// The decoded path covers %2e%2e; the escaped one covers anything the
-	// URL parser decoded differently from what the upstream will receive.
 	return true
 }
 

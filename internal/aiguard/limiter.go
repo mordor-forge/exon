@@ -76,6 +76,11 @@ func (l *limiter) dispatch() {
 // returns errQueueFull, errQueueTimeout or ctx.Err() on failure; nothing is
 // held then.
 func (l *limiter) acquire(ctx context.Context, deadline time.Time) error {
+	// A caller already gone (e.g. cancelled while holding a tenant slot)
+	// is reported as such, never as queue_full / queue_timeout.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	if l.inflight < l.max && l.queue.Len() == 0 {
 		l.inflight++
