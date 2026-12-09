@@ -447,8 +447,12 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 	oc := bprg.OutcomeOk
 	if st.pol != nil {
 		oc = classifyHeaders(resp, &st.pol.Classifier)
-		if buffered && !overflow && oc == bprg.OutcomeOk && st.pol.Classifier.JSONRPCErrorAsErr && isJSONRPCError(prefix) {
-			oc = bprg.OutcomeErr
+		if buffered && !overflow && oc == bprg.OutcomeOk {
+			// The whole body was read to EOF, so trailers are available.
+			oc = classifyTrailers(resp, &st.pol.Classifier)
+			if oc == bprg.OutcomeOk && st.pol.Classifier.JSONRPCErrorAsErr && isJSONRPCError(prefix) {
+				oc = bprg.OutcomeErr
+			}
 		}
 	}
 	ao := observability.AttemptOk

@@ -18,17 +18,34 @@ import (
 // jsonRPCPeekLimit bounds JSON-RPC error inspection.
 const jsonRPCPeekLimit = 64 << 10
 
-// classifyHeaders maps response headers to a governor outcome.
+// classifyHeaders maps response headers to a governor outcome. It sees the
+// status code and a Trailers-Only gRPC status (Grpc-Status in the headers).
 func classifyHeaders(resp *http.Response, c *router.ClassifierConfig) bprg.Outcome {
 	if slices.Contains(c.ErrorStatusCodes, resp.StatusCode) {
 		return bprg.OutcomeErr
 	}
-	if gs := resp.Header.Get("Grpc-Status"); gs != "" {
-		if code, err := strconv.Atoi(gs); err == nil && slices.Contains(c.GRPCErrorCodes, code) {
-			return bprg.OutcomeErr
-		}
+	if isGRPCError(resp.Header.Get("Grpc-Status"), c) {
+		return bprg.OutcomeErr
 	}
 	return bprg.OutcomeOk
+}
+
+// classifyTrailers inspects the gRPC status carried in HTTP trailers, the
+// normal (non Trailers-Only) gRPC encoding. Trailers exist only once the
+// body has been read to EOF, i.e. in Buffered mode without overflow.
+func classifyTrailers(resp *http.Response, c *router.ClassifierConfig) bprg.Outcome {
+	if isGRPCError(resp.Trailer.Get("Grpc-Status"), c) {
+		return bprg.OutcomeErr
+	}
+	return bprg.OutcomeOk
+}
+
+func isGRPCError(gs string, c *router.ClassifierConfig) bool {
+	if gs == "" {
+		return false
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(gs))
+	return err == nil && slices.Contains(c.GRPCErrorCodes, code)
 }
 
 // isJSONRPCError reports whether a buffered JSON body is a JSON-RPC error
