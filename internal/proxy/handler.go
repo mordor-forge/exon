@@ -511,6 +511,9 @@ func (h *Handler) outboundRequest(ctx context.Context, st *requestState, ep *rou
 	r := st.r
 	out := r.Clone(ctx)
 	out.RequestURI = ""
+	// Connection management is hop-by-hop: a client's "Connection: close"
+	// must not tear down pooled upstream connections.
+	out.Close = false
 	out.URL.Scheme = ep.Scheme
 	out.URL.Host = ep.Host
 	out.Host = r.Host
@@ -552,10 +555,18 @@ func (h *Handler) outboundRequest(ctx context.Context, st *requestState, ep *rou
 		out.Header.Set(ah.Name, ah.Value)
 	}
 	switch {
+	case st.body != nil && len(st.body) == 0:
+		out.Body = http.NoBody
+		out.ContentLength = 0
+		out.TransferEncoding = nil
+		out.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
 	case st.body != nil:
+		// The body is fully buffered: send it with a Content-Length rather
+		// than echoing the client's chunked Transfer-Encoding.
 		b := st.body
 		out.Body = io.NopCloser(bytes.NewReader(b))
 		out.ContentLength = int64(len(b))
+		out.TransferEncoding = nil
 		out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
 	case st.stream != nil:
 		out.Body = io.NopCloser(st.stream)
@@ -566,6 +577,7 @@ func (h *Handler) outboundRequest(ctx context.Context, st *requestState, ep *rou
 	default:
 		out.Body = http.NoBody
 		out.ContentLength = 0
+		out.TransferEncoding = nil
 		out.GetBody = nil
 	}
 	return out
