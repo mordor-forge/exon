@@ -1,8 +1,9 @@
 // Package router holds the pure routing intermediate representation shared by
 // the Kubernetes controller and standalone mode, and compiles it into an
 // immutable, lock-free CompiledRouter. It imports only the standard library,
-// pkg/bprg and the stdlib-only internal/auth and internal/aiguard packages
-// (never Kubernetes client code).
+// pkg/bprg and the stdlib-only internal/auth, internal/aiguard,
+// internal/aimodel and internal/credpool packages (never Kubernetes client
+// code).
 package router
 
 import (
@@ -11,7 +12,9 @@ import (
 	"time"
 
 	"github.com/mordor-forge/exon/internal/aiguard"
+	"github.com/mordor-forge/exon/internal/aimodel"
 	"github.com/mordor-forge/exon/internal/auth"
+	"github.com/mordor-forge/exon/internal/credpool"
 	"github.com/mordor-forge/exon/pkg/bprg"
 )
 
@@ -114,6 +117,11 @@ type RouteRule struct {
 	Auth *auth.Config
 	// Guard is the attached AIGuardPolicy (nil: no admission guards).
 	Guard *aiguard.Config
+	// ModelRouter is the attached ModelRouterPolicy (nil: plain routing). A
+	// policy that failed to compile is aimodel.FailClosedConfig, never nil,
+	// so a broken policy never exposes the rule's static backends. Every
+	// target backend ID must exist in SnapshotIR.Backends.
+	ModelRouter *aimodel.Config
 
 	// Order breaks precedence ties (lower wins); typically route creation
 	// order. Compile falls back to the IR slice order.
@@ -163,6 +171,10 @@ type BackendPool struct {
 	Endpoints   []Endpoint
 	AuthHeaders []AuthHeader
 	Transport   TransportConfig
+	// CredentialPool is the resolved ExternalBackend.spec.credentialPool
+	// (nil: static AuthHeaders only). Its runtime state (cooldowns, OAuth2
+	// tokens) lives in a credpool.Registry and survives reloads.
+	CredentialPool *credpool.Config
 }
 
 // TLSCert is a listener certificate selected by SNI hostname.

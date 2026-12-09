@@ -13,7 +13,9 @@ import (
 	"sync/atomic"
 
 	"github.com/mordor-forge/exon/internal/aiguard"
+	"github.com/mordor-forge/exon/internal/aimodel"
 	"github.com/mordor-forge/exon/internal/auth"
+	"github.com/mordor-forge/exon/internal/credpool"
 	"github.com/mordor-forge/exon/pkg/bprg"
 )
 
@@ -37,6 +39,45 @@ type CompiledRule struct {
 	// 500 because their weighted backendRef slot is invalid (1 when every
 	// backendRef is invalid).
 	InvalidFraction float64
+	// ModelRouter routes JSON requests by model (nil: plain routing).
+	ModelRouter *ModelRouter
+	// CredBufferLimit is the request body size up to which bodies are
+	// buffered so a credential slot cooldown can fail over to the next slot
+	// (0: no backend of the rule can fail over between slots).
+	CredBufferLimit int64
+}
+
+// ModelRouter is a compiled ModelRouterPolicy: its validated config plus a
+// picker per target backend.
+type ModelRouter struct {
+	Config  *aimodel.Config
+	pickers map[string]*Picker
+}
+
+// Picker returns the endpoint picker of a target backend (never nil; an
+// unknown or empty backend yields an empty picker).
+func (m *ModelRouter) Picker(backendID string) *Picker {
+	if p := m.pickers[backendID]; p != nil {
+		return p
+	}
+	return &Picker{}
+}
+
+// credBufferLimit is the largest maxFailoverBodyBytes of the rule's pools
+// that can fail over between credential slots.
+func credBufferLimit(refs []BackendRef, pools map[string]*BackendPool) int64 {
+	var limit int64
+	for _, ref := range refs {
+		p := pools[ref.BackendID]
+		if p == nil || p.CredentialPool == nil {
+			continue
+		}
+		cp := p.CredentialPool
+		if cp.MaxFailoverAttempts > 0 && len(cp.Slots) > 1 {
+			limit = max(limit, cp.MaxFailoverBodyBytes)
+		}
+	}
+	return limit
 }
 
 // invalidFraction is InvalidBackendWeight / (InvalidBackendWeight + the
@@ -70,6 +111,9 @@ type CompiledRouter struct {
 	rules      []*CompiledRule
 	certs      map[string]*tls.Certificate
 	defCert    *tls.Certificate
+	// creds binds every backend with a credential pool to its runtime
+	// state (keyed by backend ID).
+	creds map[string]*credpool.Pool
 	// meta indexes RFC 9728 protected-resource metadata paths. It is
 	// consulted before route matching so metadata is always served by exon
 	// and never forwarded upstream.
@@ -137,6 +181,25 @@ func (e *metaEntry) hostScore(host string) int {
 // Rules returns every compiled rule (read-only).
 func (c *CompiledRouter) Rules() []*CompiledRule { return c.rules }
 
+// CredentialPool returns the runtime credential pool of a backend, or nil.
+func (c *CompiledRouter) CredentialPool(backendID string) *credpool.Pool {
+	return c.creds[backendID]
+}
+
+// CredentialPools returns every bound credential pool, sorted by backend ID.
+func (c *CompiledRouter) CredentialPools() []*credpool.Pool {
+	ids := make([]string, 0, len(c.creds))
+	for id := range c.creds {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]*credpool.Pool, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, c.creds[id])
+	}
+	return out
+}
+
 // RuleByKey returns the rule with the given key.
 func (c *CompiledRouter) RuleByKey(key string) *CompiledRule {
 	for _, r := range c.rules {
@@ -189,6 +252,9 @@ type Registries struct {
 	// Guard preserves live concurrency limiters across reloads (nil: a
 	// private registry is created per Compile).
 	Guard *aiguard.Registry
+	// Creds preserves credential slot cooldowns and OAuth2 tokens across
+	// reloads (nil: a private registry is created per Compile).
+	Creds *credpool.Registry
 }
 
 // CompileWith is Compile with explicit runtime registries.
@@ -197,7 +263,8 @@ func CompileWith(ir *SnapshotIR, regs Registries) (*CompiledRouter, error) {
 		return nil, errors.New("router: nil snapshot")
 	}
 	reg := regs.Governors
-	c := &CompiledRouter{exact: map[string][]*matchEntry{}, certs: map[string]*tls.Certificate{}, meta: map[string][]metaEntry{}}
+	c := &CompiledRouter{exact: map[string][]*matchEntry{}, certs: map[string]*tls.Certificate{}, meta: map[string][]metaEntry{},
+		creds: map[string]*credpool.Pool{}}
 	type pendingGate struct {
 		cr     *CompiledRule
 		rr     *RouteRule
@@ -206,6 +273,19 @@ func CompileWith(ir *SnapshotIR, regs Registries) (*CompiledRouter, error) {
 	var gates []pendingGate
 	var govs []pendingGov
 	checkedPools := map[string]bool{}
+	checkPool := func(key, id string) error {
+		pool, ok := ir.Backends[id]
+		if !ok || pool == nil {
+			return fmt.Errorf("router: rule %q references unknown backend %q", key, id)
+		}
+		if !checkedPools[id] {
+			checkedPools[id] = true
+			if ca := pool.Transport.CAPEM; len(ca) > 0 && !x509.NewCertPool().AppendCertsFromPEM(ca) {
+				return fmt.Errorf("router: backend %q: CA bundle contains no valid PEM certificate", id)
+			}
+		}
+		return nil
+	}
 	seen := map[string]Protocol{}
 	byKey := map[string]*CompiledRule{}
 	type sortable struct {
@@ -233,14 +313,14 @@ func CompileWith(ir *SnapshotIR, regs Registries) (*CompiledRouter, error) {
 		}
 		seen[rr.Key] |= keyProtos
 		for _, b := range rr.Backends {
-			pool, ok := ir.Backends[b.BackendID]
-			if !ok || pool == nil {
-				return nil, fmt.Errorf("router: rule %q references unknown backend %q", rr.Key, b.BackendID)
+			if err := checkPool(rr.Key, b.BackendID); err != nil {
+				return nil, err
 			}
-			if !checkedPools[b.BackendID] {
-				checkedPools[b.BackendID] = true
-				if ca := pool.Transport.CAPEM; len(ca) > 0 && !x509.NewCertPool().AppendCertsFromPEM(ca) {
-					return nil, fmt.Errorf("router: backend %q: CA bundle contains no valid PEM certificate", b.BackendID)
+		}
+		if mr := rr.ModelRouter; mr != nil {
+			for _, id := range mr.BackendIDs() {
+				if err := checkPool(rr.Key, id); err != nil {
+					return nil, err
 				}
 			}
 		}
@@ -253,6 +333,14 @@ func CompileWith(ir *SnapshotIR, regs Registries) (*CompiledRouter, error) {
 				RequestHeaders: rr.RequestHeaders, ResponseHeaders: rr.ResponseHeaders,
 				URLRewrite: rr.URLRewrite, Picker: newPicker(rr.Backends, ir.Backends),
 				InvalidFraction: invalidFraction(rr),
+				CredBufferLimit: credBufferLimit(rr.Backends, ir.Backends),
+			}
+			if mr := rr.ModelRouter; mr != nil {
+				cm := &ModelRouter{Config: mr, pickers: map[string]*Picker{}}
+				for _, id := range mr.BackendIDs() {
+					cm.pickers[id] = newPicker([]BackendRef{{BackendID: id, Weight: 1}}, ir.Backends)
+				}
+				cr.ModelRouter = cm
 			}
 			if rr.URLRewrite != nil && rr.URLRewrite.ReplaceFullPath != nil && rr.URLRewrite.ReplacePrefixMatch != nil {
 				return nil, fmt.Errorf("router: rule %q sets both replaceFullPath and replacePrefixMatch", rr.Key)
@@ -385,6 +473,18 @@ func CompileWith(ir *SnapshotIR, regs Registries) (*CompiledRouter, error) {
 	if err := acquireGovernors(reg, govs); err != nil {
 		return nil, err
 	}
+	// Bind credential pools: slot cooldowns and cached OAuth2 tokens of
+	// unchanged slots carry over from the previous snapshot.
+	credReg := regs.Creds
+	for id, pool := range ir.Backends {
+		if pool == nil || pool.CredentialPool == nil {
+			continue
+		}
+		if credReg == nil {
+			credReg = credpool.NewRegistry(credpool.RegistryOptions{})
+		}
+		c.creds[id] = credReg.Bind(pool.CredentialPool)
+	}
 	// Everything validated: bind auth and guard gates (shared JWKS caches,
 	// preserved limiters) and index RFC 9728 metadata paths.
 	authReg, guardReg := regs.Auth, regs.Guard
@@ -498,6 +598,7 @@ type Table struct {
 	reg   *bprg.PartitionedRegistry
 	auth  *auth.Registry
 	guard *aiguard.Registry
+	creds *credpool.Registry
 	mu    sync.Mutex
 	gen   uint64
 }
@@ -518,14 +619,17 @@ func NewTableWith(regs Registries) *Table {
 	if regs.Guard == nil {
 		regs.Guard = aiguard.NewRegistry()
 	}
-	t := &Table{reg: regs.Governors, auth: regs.Auth, guard: regs.Guard}
+	if regs.Creds == nil {
+		regs.Creds = credpool.NewRegistry(credpool.RegistryOptions{})
+	}
+	t := &Table{reg: regs.Governors, auth: regs.Auth, guard: regs.Guard, creds: regs.Creds}
 	empty, _ := CompileWith(&SnapshotIR{}, t.registries())
 	t.ptr.Store(empty)
 	return t
 }
 
 func (t *Table) registries() Registries {
-	return Registries{Governors: t.reg, Auth: t.auth, Guard: t.guard}
+	return Registries{Governors: t.reg, Auth: t.auth, Guard: t.guard, Creds: t.creds}
 }
 
 // Registry returns the governor registry.
@@ -536,6 +640,9 @@ func (t *Table) AuthRegistry() *auth.Registry { return t.auth }
 
 // GuardRegistry returns the admission limiter registry.
 func (t *Table) GuardRegistry() *aiguard.Registry { return t.guard }
+
+// CredentialRegistry returns the credential pool runtime registry.
+func (t *Table) CredentialRegistry() *credpool.Registry { return t.creds }
 
 // Load returns the current snapshot (lock-free).
 func (t *Table) Load() *CompiledRouter { return t.ptr.Load() }
@@ -566,5 +673,6 @@ func (t *Table) Apply(ir *SnapshotIR) (*CompiledRouter, error) {
 	}
 	t.auth.Retain(gates)
 	t.guard.Retain(guards)
+	t.creds.Retain(c.CredentialPools())
 	return c, nil
 }
