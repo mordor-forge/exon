@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mordor-forge/exon/internal/aiguard"
@@ -51,4 +53,36 @@ func TestInvalidTargetGuardFailsClosed(t *testing.T) {
 			t.Fatal("failover target served despite its invalid guard")
 		}
 	})
+}
+
+// The guard gauges include model-target guards, summed into their rule.
+func TestGuardSourceIncludesTargetGuards(t *testing.T) {
+	entered, hold := make(chan struct{}, 1), make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(hold) }) }
+	up := &observer{handler: func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}}
+	mr := buildModels(t, aimodel.PolicySpec{Routes: []aimodel.RouteSpec{{Name: "gpt", Match: aimodel.MatchSpec{Model: "gpt-x"},
+		Targets: []aimodel.TargetSpec{target("cloud", "cloud", "")}}}})
+	g := buildGuard(t, aiguard.PolicySpec{Concurrency: &aiguard.ConcurrencySpec{MaxInFlight: 2}})
+	s := newAIStack(t, modelIR(mr, router.RouteRule{TargetGuards: map[string]*aiguard.Config{"cloud": g}}, poolFor(t, "cloud", up)), nil)
+	t.Cleanup(release) // before the upstream server's Close (cleanups run LIFO)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = s.do(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-x"}`), jsonHdr())
+	}()
+	<-entered
+	samples := GuardSource(s.table)()
+	if len(samples) != 1 || samples[0].InFlight != 1 || samples[0].Labels.Rule != "llm" {
+		t.Fatalf("guard samples %+v", samples)
+	}
+	release()
+	<-done
 }

@@ -59,6 +59,18 @@ type ModelRouter struct {
 // none).
 func (m *ModelRouter) Guard(backendID string) *aiguard.Gate { return m.guards[backendID] }
 
+// Guards returns the target guards of every backend (nil receiver: none).
+func (m *ModelRouter) Guards() []*aiguard.Gate {
+	if m == nil {
+		return nil
+	}
+	out := make([]*aiguard.Gate, 0, len(m.guards))
+	for _, g := range m.guards {
+		out = append(out, g)
+	}
+	return out
+}
+
 // targetGuardKey is the limiter key of a target guard of rule.
 func targetGuardKey(rule, backendID string) string { return rule + "\x00target\x00" + backendID }
 

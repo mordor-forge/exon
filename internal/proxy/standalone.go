@@ -587,17 +587,25 @@ func GovernorSource(t *router.Table) func() []observability.GovernorSample {
 
 // GuardSource lists the live AIGuardPolicy limiters of the table's current
 // snapshot for the exon_aiguard_inflight / exon_aiguard_queue_depth gauges.
+// A rule's sample sums its own guard and the guards of its model targets'
+// backends (labels stay namespace / route / rule).
 func GuardSource(t *router.Table) func() []observability.GuardSample {
 	return func() []observability.GuardSample {
 		var out []observability.GuardSample
 		for _, r := range t.Load().Rules() {
-			if r.Guard == nil {
+			gates := r.ModelRouter.Guards()
+			if r.Guard != nil {
+				gates = append(gates, r.Guard)
+			}
+			if len(gates) == 0 {
 				continue
 			}
-			out = append(out, observability.GuardSample{
-				Labels:   observability.RouteLabels{Namespace: r.Namespace, Route: r.Route, Rule: r.Rule},
-				InFlight: r.Guard.InFlight(), QueueDepth: r.Guard.QueueDepth(),
-			})
+			s := observability.GuardSample{Labels: observability.RouteLabels{Namespace: r.Namespace, Route: r.Route, Rule: r.Rule}}
+			for _, g := range gates {
+				s.InFlight += g.InFlight()
+				s.QueueDepth += g.QueueDepth()
+			}
+			out = append(out, s)
 		}
 		return out
 	}
