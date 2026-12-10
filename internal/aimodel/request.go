@@ -454,6 +454,7 @@ func openAIToAnthropicRequest(f map[string]json.RawMessage, model string, defMax
 			o.raw("metadata", (&obj{}).set("user_id", u).bytes())
 		}
 	}
+	hasTools := false
 	if present(f, "tools") {
 		var tools []oaTool
 		if json.Unmarshal(f["tools"], &tools) != nil {
@@ -477,8 +478,9 @@ func openAIToAnthropicRequest(f map[string]json.RawMessage, model string, defMax
 		if len(at) > 0 {
 			o.set("tools", at)
 		}
+		hasTools = len(at) > 0
 	}
-	tc, err := anthropicToolChoice(f)
+	tc, err := anthropicToolChoice(f, hasTools)
 	if err != nil {
 		return nil, err
 	}
@@ -541,10 +543,13 @@ func anthropicUserBlocks(content json.RawMessage, textBlock func(string, json.Ra
 	return blocks, nil
 }
 
-func anthropicToolChoice(f map[string]json.RawMessage) (json.RawMessage, error) {
+// anthropicToolChoice maps tool_choice / parallel_tool_calls. Anthropic
+// rejects tool_choice without tools: without any, auto / none are dropped
+// and a required or named choice is a client error (as on OpenAI).
+func anthropicToolChoice(f map[string]json.RawMessage, hasTools bool) (json.RawMessage, error) {
 	disableParallel := bytes.Equal(bytes.TrimSpace(f["parallel_tool_calls"]), []byte("false"))
 	if !present(f, "tool_choice") {
-		if disableParallel && present(f, "tools") {
+		if disableParallel && hasTools {
 			return (&obj{}).set("type", "auto").set("disable_parallel_tool_use", true).bytes(), nil
 		}
 		return nil, nil
@@ -554,6 +559,12 @@ func anthropicToolChoice(f map[string]json.RawMessage) (json.RawMessage, error) 
 	if raw[0] == '"' {
 		var s string
 		_ = json.Unmarshal(raw, &s)
+		switch {
+		case (s == "auto" || s == "none") && !hasTools:
+			return nil, nil
+		case s == "required" && !hasTools:
+			return nil, invalidRequest("tool_choice requires tools")
+		}
 		switch s {
 		case "auto":
 			o.set("type", "auto")
@@ -572,6 +583,9 @@ func anthropicToolChoice(f map[string]json.RawMessage) (json.RawMessage, error) 
 		}
 		if json.Unmarshal(raw, &named) != nil || named.Function.Name == "" {
 			return nil, invalidRequest("tool_choice must name a function")
+		}
+		if !hasTools {
+			return nil, invalidRequest("tool_choice requires tools")
 		}
 		o.set("type", "tool").set("name", named.Function.Name)
 	}

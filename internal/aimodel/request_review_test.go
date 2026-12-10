@@ -2,6 +2,7 @@ package aimodel
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -56,5 +57,40 @@ func TestGeminiReasoningEffortNone(t *testing.T) {
 	}
 	if string(got.GenerationConfig.ThinkingConfig["includeThoughts"]) != "true" {
 		t.Fatalf("low effort: %s", req.Body)
+	}
+}
+
+// Without tools, no tool_choice reaches Anthropic (which rejects it): an
+// empty tools list plus parallel_tool_calls:false or tool_choice auto/none
+// drops it, and a required or named choice is a 400.
+func TestAnthropicToolChoiceWithoutTools(t *testing.T) {
+	msgs := `"messages":[{"role":"user","content":"hi"}]`
+	for _, body := range []string{
+		`{"model":"m",` + msgs + `,"tools":[],"parallel_tool_calls":false}`,
+		`{"model":"m",` + msgs + `,"parallel_tool_calls":false}`,
+		`{"model":"m",` + msgs + `,"tools":[],"tool_choice":"auto"}`,
+		`{"model":"m",` + msgs + `,"tool_choice":"none"}`,
+	} {
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal(build(t, OpenAIChatToAnthropic, body, "m").Body, &got); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := got["tool_choice"]; ok {
+			t.Errorf("%s: tool_choice %s sent without tools", body, got["tool_choice"])
+		}
+	}
+	for _, body := range []string{
+		`{"model":"m",` + msgs + `,"tools":[],"tool_choice":"required"}`,
+		`{"model":"m",` + msgs + `,"tool_choice":{"type":"function","function":{"name":"f"}}}`,
+	} {
+		if _, err := BuildRequest(mustTarget(OpenAIChatToAnthropic), []byte(body), "m", ""); err == nil {
+			t.Errorf("%s: accepted", body)
+		}
+	}
+	// With tools, parallel_tool_calls:false still disables parallel use.
+	req := build(t, OpenAIChatToAnthropic, `{"model":"m",`+msgs+
+		`,"tools":[{"type":"function","function":{"name":"f"}}],"parallel_tool_calls":false}`, "m")
+	if !strings.Contains(string(req.Body), `"disable_parallel_tool_use":true`) {
+		t.Errorf("parallel_tool_calls lost: %s", req.Body)
 	}
 }
