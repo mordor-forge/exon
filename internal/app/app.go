@@ -53,6 +53,7 @@ type Runtime struct {
 	Telemetry  *telemetry.Manager
 	Exporter   *observability.Exporter
 	Transports *proxy.HTTPTransportFactory
+	Creds      *credpool.Registry
 	Handler    *proxy.Handler
 	Server     *proxy.Server
 	Logger     *slog.Logger
@@ -83,7 +84,7 @@ func New(ctx context.Context, opts Options) *Runtime {
 	h.Exporter = observability.NewExporter(observability.OTLPConfig{Endpoint: OTLPEndpointFromEnv(opts.OTLPEndpoint)}, metrics)
 	rt := &Runtime{
 		Opts: opts, Registry: reg, Table: table, Metrics: metrics, Telemetry: h.Telemetry,
-		Exporter: h.Exporter, Transports: transports, Handler: h, Logger: log,
+		Exporter: h.Exporter, Transports: transports, Creds: credReg, Handler: h, Logger: log,
 	}
 	// Fail /readyz the moment shutdown starts, before the drain, so load
 	// balancers stop sending new traffic while in-flight requests finish.
@@ -212,5 +213,6 @@ func (rt *Runtime) Run(ctx context.Context) error {
 	wg.Wait()
 	rt.Telemetry.Close()
 	rt.Transports.CloseIdle()
+	rt.Creds.CloseIdle()
 	return errors.Join(err, adminErr)
 }

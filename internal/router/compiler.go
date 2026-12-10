@@ -54,6 +54,15 @@ type ModelRouter struct {
 	pickers map[string]*Picker
 }
 
+// Pickers returns the endpoint pickers of every target backend.
+func (m *ModelRouter) Pickers() []*Picker {
+	out := make([]*Picker, 0, len(m.pickers))
+	for _, p := range m.pickers {
+		out = append(out, p)
+	}
+	return out
+}
+
 // Picker returns the endpoint picker of a target backend (never nil; an
 // unknown or empty backend yields an empty picker).
 func (m *ModelRouter) Picker(backendID string) *Picker {

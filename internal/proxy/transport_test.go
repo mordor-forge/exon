@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"github.com/mordor-forge/exon/internal/aimodel"
 	"net/http"
 	"testing"
 	"time"
@@ -98,4 +99,32 @@ func BenchmarkHTTPTransportFactoryLookup(b *testing.B) {
 			}
 		}
 	})
+}
+
+// Model-routed targets are not static backendRefs: Prune must keep their
+// transports.
+func TestHTTPTransportFactoryPruneKeepsModelTargets(t *testing.T) {
+	f := NewHTTPTransportFactory()
+	m := &router.BackendPool{ID: "m", Transport: router.TransportConfig{EnableH2C: true},
+		Endpoints: []router.Endpoint{{ID: "1", Scheme: "http", Host: "m.example.internal:80", Weight: 1}}}
+	mr := buildModels(t, aimodel.PolicySpec{Routes: []aimodel.RouteSpec{{Name: "r", Match: aimodel.MatchSpec{Default: true},
+		Targets: []aimodel.TargetSpec{target("p", "m", "")}}}})
+	live, err := router.Compile(&router.SnapshotIR{
+		Backends: map[string]*router.BackendPool{"m": m},
+		Rules:    []router.RouteRule{{Key: "ns/r/0", ModelRouter: mr}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Rules()[0].ModelRouter.Picker("m").Len() == 0 {
+		t.Fatal("model target picker not compiled")
+	}
+	tm, _ := f.Transport(m)
+	f.Prune(live)
+	if _, ok := f.byPool.Load(m); !ok {
+		t.Fatal("model target pool pruned")
+	}
+	if tm2, _ := f.Transport(m); tm2 != tm {
+		t.Fatal("model target transport was rebuilt after Prune")
+	}
 }

@@ -84,8 +84,15 @@ func (f *HTTPTransportFactory) Prune(live *router.CompiledRouter) {
 	pools := map[*router.BackendPool]struct{}{}
 	if live != nil {
 		for _, r := range live.Rules() {
-			for _, ep := range r.Picker.Endpoints() {
-				pools[ep.Pool] = struct{}{}
+			pickers := []*router.Picker{r.Picker}
+			if r.ModelRouter != nil {
+				// Model-routed targets are not static backendRefs.
+				pickers = append(pickers, r.ModelRouter.Pickers()...)
+			}
+			for _, p := range pickers {
+				for _, ep := range p.Endpoints() {
+					pools[ep.Pool] = struct{}{}
+				}
 			}
 		}
 	}

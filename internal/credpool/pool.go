@@ -142,15 +142,22 @@ func (r *Registry) Bind(cfg *Config) *Pool {
 	return p
 }
 
-// Retain drops slot state not referenced by live pools.
+// Retain drops slot state not referenced by live pools and closes the
+// token-endpoint transports no live OAuth2 slot uses.
 func (r *Registry) Retain(live []*Pool) {
 	keep := map[string]struct{}{}
+	keepRT := map[string]struct{}{}
 	for _, p := range live {
 		if p == nil {
 			continue
 		}
 		for _, k := range p.keys {
 			keep[k] = struct{}{}
+		}
+		for _, sc := range p.cfg.Slots {
+			if sc.oauth != nil {
+				keepRT[sc.oauth.tls.key()] = struct{}{}
+			}
 		}
 	}
 	r.mu.Lock()
@@ -159,6 +166,35 @@ func (r *Registry) Retain(live []*Pool) {
 		if _, ok := keep[k]; !ok {
 			delete(r.states, k)
 		}
+	}
+	for k, rt := range r.transports {
+		if _, ok := keepRT[k]; !ok {
+			closeIdle(rt)
+			delete(r.transports, k)
+		}
+	}
+}
+
+// CloseIdle closes the idle connections of every token-endpoint transport
+// (shutdown).
+func (r *Registry) CloseIdle() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rt := range r.transports {
+		closeIdle(rt)
+	}
+}
+
+// TransportCount returns the number of cached token transports (tests).
+func (r *Registry) TransportCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.transports)
+}
+
+func closeIdle(rt http.RoundTripper) {
+	if c, ok := rt.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
 	}
 }
 

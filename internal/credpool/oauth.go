@@ -141,9 +141,14 @@ func (r *Registry) tokenClient(t tlsConfig) (*http.Client, error) {
 	}, nil
 }
 
-func (r *Registry) transport(t tlsConfig) (http.RoundTripper, error) {
+// key identifies the token transport of a TLS configuration.
+func (t tlsConfig) key() string {
 	h := sha256.Sum256(t.caPEM)
-	key := strconv.FormatBool(t.insecure) + "|" + t.serverName + "|" + hex.EncodeToString(h[:])
+	return strconv.FormatBool(t.insecure) + "|" + t.serverName + "|" + hex.EncodeToString(h[:])
+}
+
+func (r *Registry) transport(t tlsConfig) (http.RoundTripper, error) {
+	key := t.key()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if rt, ok := r.transports[key]; ok {

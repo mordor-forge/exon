@@ -406,3 +406,27 @@ func TestParseExpiresIn(t *testing.T) {
 		}
 	}
 }
+
+// Retain closes and forgets token transports no live OAuth2 slot uses.
+func TestRegistryRetainPrunesTokenTransports(t *testing.T) {
+	e := newEnv()
+	ts := newTokenServer(t)
+	ts.respond = func(w http.ResponseWriter, n int64) {
+		_, _ = fmt.Fprintf(w, `{"access_token":"tok-%d","expires_in":300}`, n)
+	}
+	p := oauthPool(t, e, refreshSlot("sub", ts.srv.URL+"/token"))
+	acquire(t, p, "", 0)
+	if n := e.reg.TransportCount(); n != 1 {
+		t.Fatalf("transports after refresh: %d", n)
+	}
+	e.reg.Retain([]*Pool{p})
+	if n := e.reg.TransportCount(); n != 1 {
+		t.Fatalf("live OAuth2 slot lost its transport: %d", n)
+	}
+	static := e.reg.Bind(mustBuild(t, PoolSpec{Slots: []SlotSpec{staticSlot("k", "v")}}, BuildOptions{}))
+	e.reg.Retain([]*Pool{static})
+	if n := e.reg.TransportCount(); n != 0 {
+		t.Fatalf("unused token transport retained: %d", n)
+	}
+	e.reg.CloseIdle()
+}
