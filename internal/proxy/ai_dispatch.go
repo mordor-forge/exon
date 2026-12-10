@@ -123,6 +123,12 @@ func (st *requestState) recordUsage(u aimodel.Usage) {
 
 // writeAIError writes an OpenAI-compatible JSON error envelope.
 func writeAIError(w http.ResponseWriter, status int, code, msg string, retryAfter int) {
+	writeAIErrorWith(w, status, code, msg, retryAfter, nil)
+}
+
+// writeAIErrorWith is writeAIError with a hook that may adjust the headers
+// after the envelope's own and before they are committed.
+func writeAIErrorWith(w http.ResponseWriter, status int, code, msg string, retryAfter int, headers func(http.Header)) {
 	typ := "invalid_request_error"
 	switch {
 	case status == http.StatusTooManyRequests:
@@ -147,6 +153,9 @@ func writeAIError(w http.ResponseWriter, status int, code, msg string, retryAfte
 		h.Set("Connection", "close")
 	}
 	h.Set("Content-Length", strconv.Itoa(len(body)+1))
+	if headers != nil {
+		headers(h)
+	}
 	w.WriteHeader(status)
 	_, _ = w.Write(append(body, '\n'))
 }
@@ -628,9 +637,10 @@ func (h *Handler) writeAIResponse(w http.ResponseWriter, st *requestState, ep *r
 // ResponseHeaderModifier as a forwarded response.
 func (h *Handler) upstreamAIError(w http.ResponseWriter, st *requestState, ep *router.PickedEndpoint, code, msg string) {
 	st.respHook = nil
-	st.routingHeaders(w.Header())
-	h.responseHeaders(w.Header(), st, ep)
-	writeAIError(w, http.StatusBadGateway, code, msg, 0)
+	writeAIErrorWith(w, http.StatusBadGateway, code, msg, 0, func(hd http.Header) {
+		st.routingHeaders(hd)
+		h.responseHeaders(hd, st, ep)
+	})
 }
 
 // writePassthrough streams a Passthrough response byte for byte while
