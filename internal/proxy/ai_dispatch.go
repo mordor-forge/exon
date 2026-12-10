@@ -393,6 +393,16 @@ func (h *Handler) dispatchModel(w http.ResponseWriter, st *requestState, body []
 		}
 		ai.target, ai.req, ai.hasNext = t, up, i+1 < n
 		st.targetGuard = rule.ModelRouter.Guard(t.BackendID)
+		if tg := st.targetGuard; tg != nil && tg != st.guardGate() && tg.Config().FailClosed != "" {
+			// An invalid AIGuardPolicy on this target's backend fails the
+			// request closed; it never silently serves the target unguarded.
+			_, _, d := tg.Admit(nil, st.r, st.tenant)
+			st.guardDec.put(d.Outcome.String(), d.Reason.String())
+			st.modelDecision(t.Provider, observability.RoutePolicyError)
+			h.logger().Debug("model target AIGuardPolicy failed closed", "route", rule.Key, "provider", t.Provider)
+			d.WriteError(w)
+			return observability.ReqDenied
+		}
 		ai.upstreamModel = t.UpstreamModel(ai.public, ai.capture)
 		st.body = up.Body
 		if st.body == nil {
