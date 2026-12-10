@@ -1115,15 +1115,17 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 	}
 }
 
-// responseHeaders applies the rule's ResponseHeaderModifier, the debug
-// headers and the request's extra headers (routing / credential slot).
+// responseHeaders applies the request's extra headers (routing / cache),
+// then the rule's ResponseHeaderModifier (which therefore has the last
+// word on them, for passthrough and translated responses alike), then the
+// debug headers.
 func (h *Handler) responseHeaders(dst http.Header, st *requestState, ep *router.PickedEndpoint) {
+	if st.respHook != nil {
+		st.respHook(dst)
+	}
 	applyHeaderModifier(dst, st.rule.ResponseHeaders)
 	if st.pol != nil && st.pol.DebugHeaders && st.lease != nil && st.ai == nil {
 		dst.Set("X-Exon-Credential-Slot", st.lease.Slot)
-	}
-	if st.respHook != nil {
-		st.respHook(dst)
 	}
 	if st.pol != nil && st.pol.DebugHeaders && st.rule.Governor != nil {
 		dst.Set("X-Exon-Mode", st.rule.Governor.Mode().String())

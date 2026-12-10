@@ -578,14 +578,14 @@ func (h *Handler) writeAIResponse(w http.ResponseWriter, st *requestState, ep *r
 			h.writeExpired(w, st)
 			return
 		}
-		writeAIError(w, http.StatusBadGateway, "upstream_error", "upstream response could not be read", 0)
+		h.upstreamAIError(w, st, ep, "upstream_error", "upstream response could not be read")
 		return
 	}
 	out, u, err := aimodel.TranslateResponse(p, b, info)
 	if err != nil {
 		ai.translateErr = true
 		st.truncated = true
-		writeAIError(w, http.StatusBadGateway, "translate_error", "upstream response could not be translated", 0)
+		h.upstreamAIError(w, st, ep, "translate_error", "upstream response could not be translated")
 		return
 	}
 	st.recordUsage(u)
@@ -606,6 +606,16 @@ func (h *Handler) writeAIResponse(w http.ResponseWriter, st *requestState, ep *r
 			h.abortExpired(st, ep)
 		}
 	}
+}
+
+// upstreamAIError answers 502 for an upstream response exon could not
+// read or translate, with the same routing headers and
+// ResponseHeaderModifier as a forwarded response.
+func (h *Handler) upstreamAIError(w http.ResponseWriter, st *requestState, ep *router.PickedEndpoint, code, msg string) {
+	st.respHook = nil
+	st.routingHeaders(w.Header())
+	h.responseHeaders(w.Header(), st, ep)
+	writeAIError(w, http.StatusBadGateway, code, msg, 0)
 }
 
 // writePassthrough streams a Passthrough response byte for byte while
@@ -641,7 +651,7 @@ func (h *Handler) writePassthrough(w http.ResponseWriter, st *requestState, ep *
 				h.writeExpired(w, st)
 				return
 			}
-			writeAIError(w, http.StatusBadGateway, "upstream_error", "upstream response could not be read", 0)
+			h.upstreamAIError(w, st, ep, "upstream_error", "upstream response could not be read")
 			return
 		}
 		prefix = head
