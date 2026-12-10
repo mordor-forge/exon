@@ -95,6 +95,11 @@ func (r *sseReader) next() (event string, data []byte, err error) {
 		case "event":
 			event, have = string(value), true
 		case "data":
+			// The event as a whole obeys the line cap, however many
+			// data: lines it is split into.
+			if len(buf)+len(value)+1 > maxSSELine {
+				return "", nil, errLineTooLong
+			}
 			if hasData {
 				buf = append(buf, '\n')
 			}
