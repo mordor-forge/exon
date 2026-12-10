@@ -541,6 +541,9 @@ func (h *Handler) writeAIResponse(w http.ResponseWriter, st *requestState, ep *r
 		w.WriteHeader(resp.StatusCode)
 		if _, err := w.Write(out); err != nil {
 			st.truncated = true
+			if h.expiredMidStream(st) {
+				h.abortExpired(st, ep)
+			}
 		}
 		return
 	}

@@ -164,6 +164,20 @@ func (h *Handler) expiredMidStream(st *requestState) bool {
 	return h.tokenExpired(st, st.r) || !time.Now().Before(st.expiry)
 }
 
+// truncatedOutcome classifies a response whose headers said success but
+// whose body was cut short: the client left, its token expired (including
+// a write that hit the expiry deadline before the auth timer fired), or
+// the upstream failed.
+func (h *Handler) truncatedOutcome(st *requestState) observability.RequestOutcome {
+	switch {
+	case st.clientCtx.Err() != nil:
+		return observability.ReqAbort
+	case h.expiredMidStream(st):
+		return observability.ReqDenied
+	}
+	return observability.ReqErr
+}
+
 // abortExpired resets a committed response whose access token expired.
 func (h *Handler) abortExpired(st *requestState, ep *router.PickedEndpoint) {
 	h.logger().Debug("access token expired mid-stream; resetting downstream stream",

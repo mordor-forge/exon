@@ -296,15 +296,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto router.Pro
 	outcome := observability.ReqErr
 	defer func() {
 		if st.truncated {
-			// Headers said success but the body was cut short.
-			switch {
-			case st.clientCtx.Err() != nil:
-				outcome = observability.ReqAbort
-			case h.tokenExpired(st, st.r):
-				outcome = observability.ReqDenied
-			default:
-				outcome = observability.ReqErr
-			}
+			outcome = h.truncatedOutcome(st)
 		}
 		st.recordGateDecisions()
 		if st.rm != nil {
