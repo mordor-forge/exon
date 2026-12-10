@@ -128,6 +128,10 @@ func (c *Config) Usable() int {
 func (c Config) String() string {
 	names := make([]string, len(c.Slots))
 	for i, s := range c.Slots {
+		if s == nil {
+			names[i] = "<nil>"
+			continue
+		}
 		names[i] = s.String()
 	}
 	return fmt.Sprintf("Config{BackendID:%s Slots:[%s] MaxFailoverAttempts:%d MaxFailoverBodyBytes:%d DisableSharedFallback:%v DefaultCooldown:%s MaxCooldown:%s SlotErrors:%d}",

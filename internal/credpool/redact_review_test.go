@@ -41,3 +41,16 @@ func TestInternalRedaction(t *testing.T) {
 		}
 	}
 }
+
+// Config.String tolerates nil slots, and SecretHeaderSpec logs its
+// valueFile path (a path, not a secret) like String does.
+func TestConfigStringNilSlotAndValueFileLog(t *testing.T) {
+	if got := (Config{BackendID: "b", Slots: []*SlotConfig{nil}}).String(); !strings.Contains(got, "<nil>") {
+		t.Fatalf("nil slot: %s", got)
+	}
+	var b bytes.Buffer
+	slog.New(slog.NewTextHandler(&b, nil)).Info("x", "h", SecretHeaderSpec{Header: "x-api-key", ValueFile: "keys/api.key"})
+	if !strings.Contains(b.String(), "keys/api.key") {
+		t.Fatalf("valueFile missing from log: %s", b.String())
+	}
+}

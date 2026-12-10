@@ -124,7 +124,7 @@ func (h SecretHeaderSpec) GoString() string { return h.String() }
 // LogValue implements slog.LogValuer.
 func (h SecretHeaderSpec) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("header", h.Header), slog.String("secretKeyRef", refString(h.SecretKeyRef)),
-		slog.String("value", secretMark(h.Value)), slog.String("valueEnv", h.ValueEnv))
+		slog.String("value", secretMark(h.Value)), slog.String("valueEnv", h.ValueEnv), slog.String("valueFile", h.ValueFile))
 }
 
 // TLSSpec configures token endpoint TLS verification.
