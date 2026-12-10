@@ -350,6 +350,21 @@ func (h *Handler) dispatchModel(w http.ResponseWriter, st *requestState, body []
 			st.tel = h.Telemetry.Get(rule.Key)
 		}
 	}
+	// A committed response that is reset mid-stream (panic) skips the
+	// outcome switch below: record its decision on the way out.
+	defer func() {
+		if p := recover(); p != nil {
+			if ai.target != nil {
+				switch {
+				case ai.translateErr:
+					st.modelDecision(ai.target.Provider, observability.RouteTranslateError)
+				case st.clientCtx.Err() == nil && !h.expiredMidStream(st):
+					st.modelDecision(ai.target.Provider, observability.RouteUnavailable)
+				}
+			}
+			panic(p)
+		}
+	}()
 	targets := ai.route.Targets
 	n := min(len(targets), 1+ai.cfg.MaxTargetFailovers)
 	for i := range n {
@@ -501,15 +516,22 @@ func (h *Handler) writeAIResponse(w http.ResponseWriter, st *requestState, ep *r
 		h.responseHeaders(dst, st, ep)
 		w.WriteHeader(resp.StatusCode)
 		_ = rc.Flush()
-		ew := &errWriter{w: w}
+		// Every translated frame re-checks the request: an expired token
+		// stops the stream before the next frame, not at the next read.
+		ew := &errWriter{w: w, ended: func() bool { return st.r.Context().Err() != nil }}
 		u, err := aimodel.NewStreamTranslator(p, info).Run(src, ew, func() { _ = rc.Flush() })
 		st.recordUsage(u)
 		if err == nil {
 			return
 		}
 		st.truncated = true
-		if ew.err != nil || st.clientCtx.Err() != nil {
-			return // client gone or write deadline (token expiry) hit
+		switch {
+		case st.clientCtx.Err() != nil:
+			return // client gone
+		case h.expiredMidStream(st):
+			h.abortExpired(st, ep)
+		case ew.err != nil:
+			return
 		}
 		if errors.Is(err, aimodel.ErrUpstreamResponse) {
 			ai.translateErr = true
@@ -555,6 +577,9 @@ func (h *Handler) writeAIResponse(w http.ResponseWriter, st *requestState, ep *r
 	w.WriteHeader(resp.StatusCode)
 	if _, err := w.Write(out); err != nil {
 		st.truncated = true
+		if h.expiredMidStream(st) {
+			h.abortExpired(st, ep)
+		}
 	}
 }
 
@@ -605,21 +630,36 @@ func (h *Handler) writePassthrough(w http.ResponseWriter, st *requestState, ep *
 			cacheHeaders(dst, usage)
 		}
 	}
+	// Usage seen before a mid-stream abort (e.g. message_start input and
+	// cache tokens) is still recorded.
+	defer func() {
+		if sse != nil {
+			usage = sse.Usage()
+		}
+		st.recordUsage(usage)
+	}()
 	h.writeResponse(w, st, ep, resp, prefix)
-	if sse != nil {
-		usage = sse.Usage()
-	}
-	st.recordUsage(usage)
 }
 
+// errRequestEnded stops a translated stream whose request context ended.
+var errRequestEnded = errors.New("proxy: request ended")
+
 // errWriter remembers the first write error (client gone or the write
-// deadline of an expiring token).
+// deadline of an expiring token). ended, when set, is checked before each
+// write.
 type errWriter struct {
-	w   io.Writer
-	err error
+	w     io.Writer
+	ended func() bool
+	err   error
 }
 
 func (e *errWriter) Write(p []byte) (int, error) {
+	if e.ended != nil && e.ended() {
+		if e.err == nil {
+			e.err = errRequestEnded
+		}
+		return 0, e.err
+	}
 	n, err := e.w.Write(p)
 	if err != nil && e.err == nil {
 		e.err = err

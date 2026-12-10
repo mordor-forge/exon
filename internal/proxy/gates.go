@@ -12,6 +12,7 @@ import (
 	"github.com/mordor-forge/exon/internal/aiguard"
 	"github.com/mordor-forge/exon/internal/auth"
 	"github.com/mordor-forge/exon/internal/observability"
+	"github.com/mordor-forge/exon/internal/router"
 )
 
 // defaultTenant is the tenant of requests on rules without an AuthPolicy.
@@ -150,6 +151,24 @@ func (h *Handler) tokenExpired(st *requestState, r *http.Request) bool {
 		return false
 	}
 	return errors.Is(context.Cause(r.Context()), auth.ErrTokenExpired)
+}
+
+// expiredMidStream reports whether a failed downstream write of a
+// committed response is the access token's expiry (the write deadline set
+// by setWriteDeadline) rather than a departed client. Such a stream must be
+// reset, never ended cleanly.
+func (h *Handler) expiredMidStream(st *requestState) bool {
+	if st.expiry.IsZero() || st.clientCtx.Err() != nil {
+		return false
+	}
+	return h.tokenExpired(st, st.r) || !time.Now().Before(st.expiry)
+}
+
+// abortExpired resets a committed response whose access token expired.
+func (h *Handler) abortExpired(st *requestState, ep *router.PickedEndpoint) {
+	h.logger().Debug("access token expired mid-stream; resetting downstream stream",
+		"route", st.rule.Key, "endpoint", ep.Hash)
+	panic(http.ErrAbortHandler)
 }
 
 // writeExpired answers a request whose token expired before the response

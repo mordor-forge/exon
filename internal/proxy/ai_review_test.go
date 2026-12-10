@@ -127,3 +127,45 @@ func TestModelCatalogSkipsGuardConcurrency(t *testing.T) {
 		t.Fatalf("in-flight request: %d", code)
 	}
 }
+
+// A translated stream that breaks after commit is reset and still counted
+// as translate_error; a passthrough stream that breaks keeps the usage it
+// already carried.
+func TestMidStreamFailuresKeepMetrics(t *testing.T) {
+	bad := &observer{handler: func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, anthropicSSEHead)
+		_, _ = io.WriteString(w, "event: content_block_delta\ndata: {not json\n\n")
+	}}
+	cut := &observer{handler: func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"id":"c","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":0}}`+"\n\n")
+		_ = http.NewResponseController(w).Flush()
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}}
+	pa, pb := poolFor(t, "a", bad), poolFor(t, "b", cut)
+	mr := buildModels(t, aimodel.PolicySpec{Routes: []aimodel.RouteSpec{
+		{Name: "claude", Match: aimodel.MatchSpec{Model: "claude-x"}, Targets: []aimodel.TargetSpec{target("anthropic", "a", "OpenAIChatToAnthropic")}},
+		{Name: "gpt", Match: aimodel.MatchSpec{Model: "gpt-x"}, Targets: []aimodel.TargetSpec{target("openai", "b", "")}},
+	}})
+	s := newAIStack(t, modelIR(mr, router.RouteRule{}, pa, pb), nil)
+	for _, m := range []string{"claude-x", "gpt-x"} {
+		resp, b, err := s.do(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"`+m+`","stream":true,"messages":[{"role":"user","content":"hi"}]}`), jsonHdr())
+		if err == nil {
+			t.Fatalf("%s: broken stream ended cleanly: %v %s", m, resp, b)
+		}
+	}
+	txt := metricsText(t, s)
+	for _, want := range []string{
+		`provider="anthropic",model="claude",outcome="translate_error"} 1`,
+		`provider="openai",model="gpt",kind="prompt"} 11`,
+	} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("metrics lack %s", want)
+		}
+	}
+}

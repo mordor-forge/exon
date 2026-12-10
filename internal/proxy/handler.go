@@ -1032,6 +1032,9 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 		}
 		if _, err := w.Write(prefix); err != nil {
 			st.truncated = true // client gone or write deadline (token expiry) hit
+			if h.expiredMidStream(st) {
+				h.abortExpired(st, ep)
+			}
 			return
 		}
 		if st.respTap != nil {
@@ -1052,6 +1055,9 @@ func (h *Handler) writeResponse(w http.ResponseWriter, st *requestState, ep *rou
 			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				st.truncated = true // client gone or write deadline (token expiry) hit
+				if h.expiredMidStream(st) {
+					h.abortExpired(st, ep)
+				}
 				return
 			}
 			if st.respTap != nil {
@@ -1120,7 +1126,6 @@ func (h *Handler) streamEnded(st *requestState, ep *router.PickedEndpoint) bool 
 	if st.clientCtx.Err() != nil {
 		return true
 	}
-	h.logger().Debug("access token expired mid-stream; resetting downstream stream",
-		"route", st.rule.Key, "endpoint", ep.Hash)
-	panic(http.ErrAbortHandler)
+	h.abortExpired(st, ep)
+	return true
 }
