@@ -18,7 +18,7 @@ type PolicySpec struct {
 	Routes                    []RouteSpec         `json:"routes"`
 	MaxInspectBodyBytes       *int64              `json:"maxInspectBodyBytes,omitempty"`
 	MaxTargetFailovers        *int32              `json:"maxTargetFailovers,omitempty"`
-	FailoverOnStatus          []int32             `json:"failoverOnStatus,omitempty"`
+	FailoverOnStatus          []int32             `json:"failoverOnStatus"`
 	EmitRoutingHeaders        *bool               `json:"emitRoutingHeaders,omitempty"`
 	PassThroughUnmatchedPaths bool                `json:"passThroughUnmatchedPaths,omitempty"`
 }

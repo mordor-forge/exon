@@ -109,12 +109,14 @@ type CredentialPoolSpec struct {
 	// header (default 60s, range 1s..24h).
 	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1s') && duration(self) <= duration('24h')",message="must be between 1s and 24h"
 	// +optional
 	DefaultCooldown string `json:"defaultCooldown,omitempty"`
 	// MaxCooldown caps Retry-After headers so a hostile or buggy upstream
 	// cannot lock out a slot indefinitely (default 15m, range 1s..24h).
 	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1s') && duration(self) <= duration('24h')",message="must be between 1s and 24h"
 	// +optional
 	MaxCooldown string `json:"maxCooldown,omitempty"`
 }
@@ -193,7 +195,10 @@ type StaticHeaderValue struct {
 // OAuth2RefreshSpec configures an RFC 6749 refresh_token grant. exon keeps
 // acquired (and rotated) tokens in memory only and never writes Secrets.
 //
-// +kubebuilder:validation:XValidation:rule="(has(self.clientID) && size(self.clientID) > 0) || has(self.clientIDSecretKeyRef)",message="clientID or clientIDSecretKeyRef is required"
+// +kubebuilder:validation:XValidation:rule="(has(self.clientID) && size(self.clientID) > 0) != has(self.clientIDSecretKeyRef)",message="exactly one of clientID or clientIDSecretKeyRef is required"
+// +kubebuilder:validation:XValidation:rule="!has(self.clientIDSecretKeyRef) || (has(self.clientIDSecretKeyRef.name) && size(self.clientIDSecretKeyRef.name) > 0 && has(self.clientIDSecretKeyRef.key) && size(self.clientIDSecretKeyRef.key) > 0)",message="clientIDSecretKeyRef requires name and key"
+// +kubebuilder:validation:XValidation:rule="!has(self.clientSecretRef) || (has(self.clientSecretRef.name) && size(self.clientSecretRef.name) > 0 && has(self.clientSecretRef.key) && size(self.clientSecretRef.key) > 0)",message="clientSecretRef requires name and key"
+// +kubebuilder:validation:XValidation:rule="has(self.refreshTokenSecretKeyRef.name) && size(self.refreshTokenSecretKeyRef.name) > 0 && has(self.refreshTokenSecretKeyRef.key) && size(self.refreshTokenSecretKeyRef.key) > 0",message="refreshTokenSecretKeyRef requires name and key"
 // +kubebuilder:validation:XValidation:rule="!has(self.authStyle) || self.authStyle != 'PublicClient' || !has(self.clientSecretRef)",message="PublicClient must not set clientSecretRef"
 // +kubebuilder:validation:XValidation:rule="!has(self.authStyle) || self.authStyle == 'PublicClient' || has(self.clientSecretRef)",message="ClientSecretBasic and ClientSecretPost require clientSecretRef"
 type OAuth2RefreshSpec struct {
@@ -236,6 +241,7 @@ type OAuth2RefreshSpec struct {
 	// range 10s..15m).
 	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(s|m))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('10s') && duration(self) <= duration('15m')",message="must be between 10s and 15m"
 	// +optional
 	RefreshSkew string `json:"refreshSkew,omitempty"`
 	// TLS configures verification for TokenURL.
@@ -246,7 +252,9 @@ type OAuth2RefreshSpec struct {
 // OAuth2ClientCredentialsSpec configures an RFC 6749 client_credentials
 // grant (machine-to-machine tokens).
 //
-// +kubebuilder:validation:XValidation:rule="(has(self.clientID) && size(self.clientID) > 0) || has(self.clientIDSecretKeyRef)",message="clientID or clientIDSecretKeyRef is required"
+// +kubebuilder:validation:XValidation:rule="(has(self.clientID) && size(self.clientID) > 0) != has(self.clientIDSecretKeyRef)",message="exactly one of clientID or clientIDSecretKeyRef is required"
+// +kubebuilder:validation:XValidation:rule="!has(self.clientIDSecretKeyRef) || (has(self.clientIDSecretKeyRef.name) && size(self.clientIDSecretKeyRef.name) > 0 && has(self.clientIDSecretKeyRef.key) && size(self.clientIDSecretKeyRef.key) > 0)",message="clientIDSecretKeyRef requires name and key"
+// +kubebuilder:validation:XValidation:rule="has(self.clientSecretRef.name) && size(self.clientSecretRef.name) > 0 && has(self.clientSecretRef.key) && size(self.clientSecretRef.key) > 0",message="clientSecretRef requires name and key"
 type OAuth2ClientCredentialsSpec struct {
 	// +kubebuilder:validation:Pattern=`^https?://\S+$`
 	// +kubebuilder:validation:MaxLength=2048
@@ -280,6 +288,7 @@ type OAuth2ClientCredentialsSpec struct {
 	Prefix *string `json:"prefix,omitempty"`
 	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(s|m))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('10s') && duration(self) <= duration('15m')",message="must be between 10s and 15m"
 	// +optional
 	RefreshSkew string `json:"refreshSkew,omitempty"`
 	// +optional
@@ -291,6 +300,8 @@ type OAuth2ClientCredentialsSpec struct {
 // Secrets). Secret updates hot-reload into the data plane.
 //
 // +kubebuilder:validation:XValidation:rule="has(self.accessTokenSecretKeyRef)",message="accessTokenSecretKeyRef is required"
+// +kubebuilder:validation:XValidation:rule="!has(self.accessTokenSecretKeyRef) || (has(self.accessTokenSecretKeyRef.name) && size(self.accessTokenSecretKeyRef.name) > 0 && has(self.accessTokenSecretKeyRef.key) && size(self.accessTokenSecretKeyRef.key) > 0)",message="accessTokenSecretKeyRef requires name and key"
+// +kubebuilder:validation:XValidation:rule="!has(self.expiresAtSecretKeyRef) || (has(self.expiresAtSecretKeyRef.name) && size(self.expiresAtSecretKeyRef.name) > 0 && has(self.expiresAtSecretKeyRef.key) && size(self.expiresAtSecretKeyRef.key) > 0)",message="expiresAtSecretKeyRef requires name and key"
 type SecretTokenSpec struct {
 	// AccessTokenSecretKeyRef selects the Secret key holding the bearer
 	// token.
@@ -305,6 +316,7 @@ type SecretTokenSpec struct {
 	// max 5m).
 	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(s|m))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s') && duration(self) <= duration('5m')",message="must be between 0s and 5m"
 	// +optional
 	ClockSkew string `json:"clockSkew,omitempty"`
 	// Header name (default "Authorization").

@@ -219,7 +219,7 @@ func TestEnvtestCRDValidation(t *testing.T) {
 					{Name: "rotated", Type: "SecretToken",
 						SecretToken: &v1alpha1.SecretTokenSpec{
 							AccessTokenSecretKeyRef: selp("llm-rotated", "access"),
-							ExpiresAtSecretKeyRef:   selp("llm-rotated", "expires-at"), ClockSkew: "30s",
+							ExpiresAtSecretKeyRef:   selp("llm-rotated", "expires-at"), ClockSkew: "0s",
 						}},
 				},
 			}
@@ -239,7 +239,7 @@ func TestEnvtestCRDValidation(t *testing.T) {
 						DefaultMaxTokens: i32(4096), ExtraHeaders: []v1alpha1.StaticHeaderValue{{Name: "X-Api-Version", Value: "1"}},
 						BackendRef: v1alpha1.ModelBackendRef{Group: "exon.mordor-forge.io", Kind: "ExternalBackend", Name: "messages"},
 					}, {
-						Provider: "local", BackendRef: v1alpha1.ModelBackendRef{Kind: "Service", Name: "vllm", Namespace: "models", Port: i32(8000)},
+						Provider: "local", RewriteModel: "$1", BackendRef: v1alpha1.ModelBackendRef{Kind: "Service", Name: "vllm", Namespace: "models", Port: i32(8000)},
 					}},
 				},
 				v1alpha1.ModelRouteRuleSpec{
@@ -425,6 +425,68 @@ func TestEnvtestCRDValidation(t *testing.T) {
 		{"model router maxTargetFailovers 5", "maxTargetFailovers", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.MaxTargetFailovers = i32(5) })},
 		{"model router inspect body below 1KiB", "maxInspectBodyBytes", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.MaxInspectBodyBytes = i64(512) })},
 		{"model router bad pathOverride", "pathOverride", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.Routes[0].Targets[0].PathOverride = "v1/x" })},
+		{"model router mid-string wildcard", "match.model", mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.Routes[0].Match.Model = "gpt-*-mini" })},
+		{"model router relative match path", "paths", mr(func(s *v1alpha1.ModelRouterPolicySpec) {
+			s.Routes[0].Match.Paths = []string{"v1/chat/completions"}
+		})},
+		{"model router $1 without wildcard", "requires a trailing * wildcard", mr(func(s *v1alpha1.ModelRouterPolicySpec) {
+			s.Routes[0].Match.Model = "gpt-x"
+			s.Routes[0].Targets[0].RewriteModel = "vendor/$1"
+		})},
+		{"oauth2 refresh token ref without key", "refreshTokenSecretKeyRef requires name and key", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "OAuth2Refresh", OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+				TokenURL: "https://idp.example.internal/token", ClientID: "c", AuthStyle: "PublicClient", RefreshTokenSecretKeyRef: sel("llm", "")}}))},
+		{"oauth2 client id ref without name", "clientIDSecretKeyRef requires name and key", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "OAuth2Refresh", OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+				TokenURL: "https://idp.example.internal/token", ClientIDSecretKeyRef: selp("", "id"), AuthStyle: "PublicClient",
+				RefreshTokenSecretKeyRef: sel("llm", "refresh")}}))},
+		{"oauth2 client id and client id ref", "exactly one of clientID or clientIDSecretKeyRef", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "OAuth2Refresh", OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+				TokenURL: "https://idp.example.internal/token", ClientID: "c", ClientIDSecretKeyRef: selp("llm", "id"),
+				AuthStyle: "PublicClient", RefreshTokenSecretKeyRef: sel("llm", "refresh")}}))},
+		{"client credentials secret ref without name", "clientSecretRef requires name and key", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "OAuth2ClientCredentials", OAuth2ClientCredentials: &v1alpha1.OAuth2ClientCredentialsSpec{
+				TokenURL: "https://idp.example.internal/token", ClientID: "c", ClientSecretRef: sel("", "secret")}}))},
+		{"client credentials refreshSkew above 15m", "must be between 10s and 15m", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "OAuth2ClientCredentials", OAuth2ClientCredentials: &v1alpha1.OAuth2ClientCredentialsSpec{
+				TokenURL: "https://idp.example.internal/token", ClientID: "c", ClientSecretRef: sel("llm", "secret"), RefreshSkew: "16m"}}))},
+		{"oauth2 refreshSkew below 10s", "must be between 10s and 15m", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "OAuth2Refresh", OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+				TokenURL: "https://idp.example.internal/token", ClientID: "c", AuthStyle: "PublicClient",
+				RefreshTokenSecretKeyRef: sel("llm", "refresh"), RefreshSkew: "5s"}}))},
+		{"secret token access ref without name", "accessTokenSecretKeyRef requires name and key", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "SecretToken", SecretToken: &v1alpha1.SecretTokenSpec{AccessTokenSecretKeyRef: selp("", "access")}}))},
+		{"secret token expires ref without key", "expiresAtSecretKeyRef requires name and key", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "SecretToken", SecretToken: &v1alpha1.SecretTokenSpec{AccessTokenSecretKeyRef: selp("llm", "access"),
+				ExpiresAtSecretKeyRef: selp("llm", "")}}))},
+		{"secret token clockSkew above 5m", "must be between 0s and 5m", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "SecretToken", SecretToken: &v1alpha1.SecretTokenSpec{AccessTokenSecretKeyRef: selp("llm", "access"), ClockSkew: "6m"}}))},
+		{"credential pool defaultCooldown zero", "must be between 1s and 24h", eb(func(s *v1alpha1.ExternalBackendSpec) {
+			pool(staticSlot("a"))(s)
+			s.CredentialPool.DefaultCooldown = "0s"
+		})},
+		{"credential pool maxCooldown above 24h", "must be between 1s and 24h", eb(func(s *v1alpha1.ExternalBackendSpec) {
+			pool(staticSlot("a"))(s)
+			s.CredentialPool.MaxCooldown = "25h"
+		})},
+	}
+	// An explicit failoverOnStatus: [] (disable status failover) survives
+	// admission and decoding; unset stays nil.
+	for _, tc := range []struct {
+		in      []int32
+		wantNil bool
+	}{{[]int32{}, false}, {nil, true}} {
+		obj := mr(func(s *v1alpha1.ModelRouterPolicySpec) { s.FailoverOnStatus = tc.in })
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatalf("failoverOnStatus %#v: %v", tc.in, err)
+		}
+		var got v1alpha1.ModelRouterPolicy
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &got); err != nil {
+			t.Fatal(err)
+		}
+		if f := got.Spec.FailoverOnStatus; (f == nil) != tc.wantNil || len(f) != 0 {
+			t.Errorf("failoverOnStatus %#v decoded as %#v", tc.in, f)
+		}
 	}
 	// An explicit empty tenant allow-list ([] = "clear the base list")
 	// must survive admission and decoding; nil (unset) must stay nil.

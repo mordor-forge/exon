@@ -46,6 +46,7 @@ type ModelMatchSpec struct {
 	// Model matches an exact string or a trailing * prefix wildcard (e.g.
 	// "deepseek/*"). Mutually exclusive with Default=true.
 	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^[^*]*\*?$`
 	// +optional
 	Model string `json:"model,omitempty"`
 	// Default matches requests whose model did not match a more specific
@@ -64,6 +65,7 @@ type ModelMatchSpec struct {
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:items:Pattern=`^/\S*$`
 	// +optional
 	Paths []string `json:"paths,omitempty"`
 }
@@ -162,6 +164,8 @@ type ModelTargetSpec struct {
 }
 
 // ModelRouteRuleSpec maps incoming models to ordered upstream targets.
+//
+// +kubebuilder:validation:XValidation:rule="!self.targets.exists(t, has(t.rewriteModel) && t.rewriteModel.contains('$1')) || (has(self.match.model) && self.match.model.endsWith('*'))",message="rewriteModel \"$1\" requires a trailing * wildcard match.model"
 type ModelRouteRuleSpec struct {
 	// Name is the bounded-cardinality label of this model route.
 	// +kubebuilder:validation:MaxLength=64
@@ -215,12 +219,13 @@ type ModelRouterPolicySpec struct {
 	// +optional
 	MaxTargetFailovers *int32 `json:"maxTargetFailovers,omitempty"`
 	// FailoverOnStatus lists upstream HTTP statuses that trigger pre-commit
-	// target failover (default [429, 502, 503, 504]).
+	// target failover (default [429, 502, 503, 504]). An explicit empty
+	// list disables status-based failover.
 	// +kubebuilder:validation:MaxItems=12
 	// +kubebuilder:validation:items:Minimum=400
 	// +kubebuilder:validation:items:Maximum=599
 	// +optional
-	FailoverOnStatus []int32 `json:"failoverOnStatus,omitempty"`
+	FailoverOnStatus []int32 `json:"failoverOnStatus"`
 	// EmitRoutingHeaders adds X-Exon-Provider, X-Exon-Model,
 	// X-Exon-Credential-Slot (and X-Exon-Cache-Read-Tokens /
 	// X-Exon-Cache-Write-Tokens on non-streaming responses). Default true.

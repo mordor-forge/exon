@@ -67,7 +67,8 @@ spec:
               failoverOnStatus:
                 description: |-
                   FailoverOnStatus lists upstream HTTP statuses that trigger pre-commit
-                  target failover (default [429, 502, 503, 504]).
+                  target failover (default [429, 502, 503, 504]). An explicit empty
+                  list disables status-based failover.
                 items:
                   format: int32
                   maximum: 599
@@ -161,6 +162,7 @@ spec:
                             Model matches an exact string or a trailing * prefix wildcard (e.g.
                             "deepseek/*"). Mutually exclusive with Default=true.
                           maxLength: 256
+                          pattern: ^[^*]*\*?$
                           type: string
                         paths:
                           description: |-
@@ -169,6 +171,7 @@ spec:
                           items:
                             maxLength: 256
                             minLength: 1
+                            pattern: ^/\S*$
                             type: string
                           maxItems: 16
                           type: array
@@ -332,6 +335,10 @@ spec:
                   - name
                   - targets
                   type: object
+                  x-kubernetes-validations:
+                  - message: rewriteModel "$1" requires a trailing * wildcard match.model
+                    rule: '!self.targets.exists(t, has(t.rewriteModel) && t.rewriteModel.contains(''$1''))
+                      || (has(self.match.model) && self.match.model.endsWith(''*''))'
                 maxItems: 128
                 minItems: 1
                 type: array

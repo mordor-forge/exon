@@ -101,6 +101,10 @@ spec:
                     maxLength: 32
                     pattern: ^([0-9]+(\.[0-9]+)?(s|m|h))+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: must be between 1s and 24h
+                      rule: duration(self) >= duration('1s') && duration(self) <=
+                        duration('24h')
                   disableSharedFallback:
                     description: |-
                       DisableSharedFallback prevents a tenant that has at least one pinned
@@ -114,6 +118,10 @@ spec:
                     maxLength: 32
                     pattern: ^([0-9]+(\.[0-9]+)?(s|m|h))+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: must be between 1s and 24h
+                      rule: duration(self) >= duration('1s') && duration(self) <=
+                        duration('24h')
                   maxFailoverAttempts:
                     description: |-
                       MaxFailoverAttempts bounds how many additional slots may be tried
@@ -269,6 +277,10 @@ spec:
                               maxLength: 32
                               pattern: ^([0-9]+(\.[0-9]+)?(s|m))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: must be between 10s and 15m
+                                rule: duration(self) >= duration('10s') && duration(self)
+                                  <= duration('15m')
                             resource:
                               description: Resource is sent as the RFC 8707 resource
                                 form parameter.
@@ -314,9 +326,18 @@ spec:
                           - tokenURL
                           type: object
                           x-kubernetes-validations:
-                          - message: clientID or clientIDSecretKeyRef is required
+                          - message: exactly one of clientID or clientIDSecretKeyRef
+                              is required
                             rule: (has(self.clientID) && size(self.clientID) > 0)
-                              || has(self.clientIDSecretKeyRef)
+                              != has(self.clientIDSecretKeyRef)
+                          - message: clientIDSecretKeyRef requires name and key
+                            rule: '!has(self.clientIDSecretKeyRef) || (has(self.clientIDSecretKeyRef.name)
+                              && size(self.clientIDSecretKeyRef.name) > 0 && has(self.clientIDSecretKeyRef.key)
+                              && size(self.clientIDSecretKeyRef.key) > 0)'
+                          - message: clientSecretRef requires name and key
+                            rule: has(self.clientSecretRef.name) && size(self.clientSecretRef.name)
+                              > 0 && has(self.clientSecretRef.key) && size(self.clientSecretRef.key)
+                              > 0
                         oauth2Refresh:
                           description: |-
                             OAuth2Refresh acquires access tokens with an RFC 6749 refresh token
@@ -380,6 +401,10 @@ spec:
                               maxLength: 32
                               pattern: ^([0-9]+(\.[0-9]+)?(s|m))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: must be between 10s and 15m
+                                rule: duration(self) >= duration('10s') && duration(self)
+                                  <= duration('15m')
                             refreshTokenSecretKeyRef:
                               description: |-
                                 RefreshTokenSecretKeyRef points to the Secret key containing the
@@ -436,9 +461,22 @@ spec:
                           - tokenURL
                           type: object
                           x-kubernetes-validations:
-                          - message: clientID or clientIDSecretKeyRef is required
+                          - message: exactly one of clientID or clientIDSecretKeyRef
+                              is required
                             rule: (has(self.clientID) && size(self.clientID) > 0)
-                              || has(self.clientIDSecretKeyRef)
+                              != has(self.clientIDSecretKeyRef)
+                          - message: clientIDSecretKeyRef requires name and key
+                            rule: '!has(self.clientIDSecretKeyRef) || (has(self.clientIDSecretKeyRef.name)
+                              && size(self.clientIDSecretKeyRef.name) > 0 && has(self.clientIDSecretKeyRef.key)
+                              && size(self.clientIDSecretKeyRef.key) > 0)'
+                          - message: clientSecretRef requires name and key
+                            rule: '!has(self.clientSecretRef) || (has(self.clientSecretRef.name)
+                              && size(self.clientSecretRef.name) > 0 && has(self.clientSecretRef.key)
+                              && size(self.clientSecretRef.key) > 0)'
+                          - message: refreshTokenSecretKeyRef requires name and key
+                            rule: has(self.refreshTokenSecretKeyRef.name) && size(self.refreshTokenSecretKeyRef.name)
+                              > 0 && has(self.refreshTokenSecretKeyRef.key) && size(self.refreshTokenSecretKeyRef.key)
+                              > 0
                           - message: PublicClient must not set clientSecretRef
                             rule: '!has(self.authStyle) || self.authStyle != ''PublicClient''
                               || !has(self.clientSecretRef)'
@@ -470,6 +508,10 @@ spec:
                               maxLength: 32
                               pattern: ^([0-9]+(\.[0-9]+)?(s|m))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: must be between 0s and 5m
+                                rule: duration(self) >= duration('0s') && duration(self)
+                                  <= duration('5m')
                             expiresAtSecretKeyRef:
                               description: |-
                                 ExpiresAtSecretKeyRef optionally points to a Secret key holding an RFC
@@ -496,6 +538,14 @@ spec:
                           x-kubernetes-validations:
                           - message: accessTokenSecretKeyRef is required
                             rule: has(self.accessTokenSecretKeyRef)
+                          - message: accessTokenSecretKeyRef requires name and key
+                            rule: '!has(self.accessTokenSecretKeyRef) || (has(self.accessTokenSecretKeyRef.name)
+                              && size(self.accessTokenSecretKeyRef.name) > 0 && has(self.accessTokenSecretKeyRef.key)
+                              && size(self.accessTokenSecretKeyRef.key) > 0)'
+                          - message: expiresAtSecretKeyRef requires name and key
+                            rule: '!has(self.expiresAtSecretKeyRef) || (has(self.expiresAtSecretKeyRef.name)
+                              && size(self.expiresAtSecretKeyRef.name) > 0 && has(self.expiresAtSecretKeyRef.key)
+                              && size(self.expiresAtSecretKeyRef.key) > 0)'
                         staticHeader:
                           description: StaticHeader injects a Secret-backed API key
                             (type StaticHeader).
