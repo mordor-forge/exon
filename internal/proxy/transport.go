@@ -96,13 +96,17 @@ func (f *HTTPTransportFactory) Prune(live *router.CompiledRouter) {
 			}
 		}
 	}
+	// Reloads compile fresh *BackendPool values with unchanged transport
+	// configuration: a transport stays as long as any live pool would
+	// resolve to its key, whether or not that pool was seen yet.
+	keys := make(map[string]struct{}, len(pools))
+	for p := range pools {
+		keys[transportKey(p.Transport)] = struct{}{}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	keys := map[string]struct{}{}
-	f.byPool.Range(func(k, v any) bool {
-		if _, ok := pools[k.(*router.BackendPool)]; ok {
-			keys[v.(*pooledTransport).key] = struct{}{}
-		} else {
+	f.byPool.Range(func(k, _ any) bool {
+		if _, ok := pools[k.(*router.BackendPool)]; !ok {
 			f.byPool.Delete(k)
 		}
 		return true
