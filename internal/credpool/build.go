@@ -435,6 +435,31 @@ func (b *slotBuilder) value(field string, ref SecretRef) string {
 	return v
 }
 
+// caRef is a caSecretRef with its key defaulted to ca.crt.
+func caRef(r SecretRef) SecretRef {
+	if r.Name != "" && r.Key == "" {
+		r.Key = "ca.crt"
+	}
+	return r
+}
+
+// checkTLS validates the syntax of a token-endpoint TLS block.
+func checkTLS(field string, t *TLSSpec) error {
+	switch {
+	case t == nil:
+		return nil
+	case t.CASecretRef != nil && t.CAFile != "":
+		return fmt.Errorf("%s: set caSecretRef or caFile, not both", field)
+	case t.CASecretRef != nil:
+		ref := caRef(*t.CASecretRef)
+		return checkRef(field+".caSecretRef", &ref)
+	}
+	return nil
+}
+
+// tls resolves a token-endpoint TLS block. A configured CA that resolves
+// to nothing usable leaves the slot unresolved: it never falls back to the
+// system roots.
 func (b *slotBuilder) tls(field string, t *TLSSpec, fp *fingerprint) tlsConfig {
 	var out tlsConfig
 	if t == nil {
@@ -442,13 +467,10 @@ func (b *slotBuilder) tls(field string, t *TLSSpec, fp *fingerprint) tlsConfig {
 		return out
 	}
 	out.insecure, out.serverName = t.InsecureSkipVerify, t.ServerName
+	hasCA := t.CASecretRef != nil || t.CAFile != ""
 	switch {
 	case t.CASecretRef != nil:
-		ref := *t.CASecretRef
-		if ref.Name != "" && ref.Key == "" {
-			ref.Key = "ca.crt"
-		}
-		out.caPEM = b.raw(field+".caSecretRef", ref)
+		out.caPEM = b.raw(field+".caSecretRef", caRef(*t.CASecretRef))
 	case t.CAFile != "":
 		ca, err := os.ReadFile(joinBase(b.opts.BaseDir, t.CAFile))
 		if err != nil && b.unresolved == "" {
@@ -456,7 +478,7 @@ func (b *slotBuilder) tls(field string, t *TLSSpec, fp *fingerprint) tlsConfig {
 		}
 		out.caPEM = ca
 	}
-	if b.unresolved == "" && len(out.caPEM) > 0 && !x509.NewCertPool().AppendCertsFromPEM(out.caPEM) {
+	if b.unresolved == "" && hasCA && !x509.NewCertPool().AppendCertsFromPEM(out.caPEM) {
 		b.unresolved = field + ": CA bundle holds no valid PEM certificate"
 	}
 	fp.add("tls", strconv.FormatBool(out.insecure), out.serverName, string(out.caPEM))
@@ -706,6 +728,9 @@ func (b *slotBuilder) oauthRefresh(field string, o *OAuth2RefreshSpec, fp *finge
 	if err := checkRef(field+".refreshTokenSecretKeyRef", &rt); err != nil {
 		return nil, err
 	}
+	if err := checkTLS(field+".tls", o.TLS); err != nil {
+		return nil, err
+	}
 	oc := &oauthConfig{grant: "refresh_token", tokenURL: o.TokenURL, scopes: slices.Clone(o.Scopes),
 		authStyle: style, header: header, prefix: prefix, skew: skew}
 	if oc.clientID, err = b.clientID(field, o.ClientID, o.ClientIDSecretKeyRef); err != nil {
@@ -751,6 +776,9 @@ func (b *slotBuilder) oauthClientCredentials(field string, o *OAuth2ClientCreden
 	}
 	cs := o.ClientSecretRef
 	if err := checkRef(field+".clientSecretRef", &cs); err != nil {
+		return nil, err
+	}
+	if err := checkTLS(field+".tls", o.TLS); err != nil {
 		return nil, err
 	}
 	oc := &oauthConfig{grant: "client_credentials", tokenURL: o.TokenURL, scopes: slices.Clone(o.Scopes),

@@ -228,3 +228,41 @@ func TestHeaderValidators(t *testing.T) {
 		t.Fatal("value validator")
 	}
 }
+
+// A configured token-endpoint CA that is empty never falls back to the
+// system roots; conflicting or half-filled CA references are config errors.
+func TestBuildEmptyCAFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "empty.pem"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withTLS := func(name string, tls *TLSSpec) SlotSpec {
+		s := refreshSlot(name, "https://idp.example.internal/t")
+		s.OAuth2Refresh.TLS = tls
+		return s
+	}
+	cc := SlotSpec{Name: "cc", Type: TypeOAuth2ClientCredentials, OAuth2ClientCredentials: &OAuth2ClientCredentialsSpec{
+		TokenURL: "https://idp.example.internal/t", ClientID: "c", ClientSecretRef: SecretRef{Value: "s"},
+		TLS: &TLSSpec{CASecretRef: &SecretRef{Name: "ca", Key: "ca.crt"}}}}
+	c, err := PoolSpec{Slots: []SlotSpec{
+		withTLS("file", &TLSSpec{CAFile: "empty.pem"}),
+		withTLS("secret", &TLSSpec{CASecretRef: &SecretRef{Name: "ca"}}),
+		cc,
+	}}.Build("b", BuildOptions{BaseDir: dir, Resolve: mapResolver(map[string]string{"ca/ca.crt": ""})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sc := range c.Slots {
+		if !strings.Contains(sc.Unresolved, "PEM") {
+			t.Errorf("slot %s with an empty CA: unresolved %q", sc.Name, sc.Unresolved)
+		}
+	}
+	for _, tls := range []*TLSSpec{
+		{CAFile: "empty.pem", CASecretRef: &SecretRef{Name: "ca", Key: "k"}},
+		{CASecretRef: &SecretRef{Key: "ca.crt"}},
+	} {
+		if _, err := (PoolSpec{Slots: []SlotSpec{withTLS("x", tls)}}).Build("b", BuildOptions{BaseDir: dir, Resolve: mapResolver(nil)}); err == nil {
+			t.Errorf("tls %v accepted", tls)
+		}
+	}
+}
