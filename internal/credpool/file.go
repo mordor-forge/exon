@@ -24,6 +24,9 @@ type fileCache struct {
 	mtime     time.Time
 	size      int64
 	loaded    bool // token is valid (parsed without error)
+	// staleExpired: an expiry-triggered recheck found the file unchanged,
+	// so further rechecks wait for the regular stat interval.
+	staleExpired bool
 	token     string
 	expiresAt time.Time
 	headers   []Header
@@ -38,26 +41,13 @@ func (p *Pool) fileToken(sc *SlotConfig, st *slotState) (string, []Header, bool)
 	now := p.reg.now()
 	fc := &st.file
 	expired := func() bool { return !fc.expiresAt.IsZero() && !now.Before(fc.expiresAt.Add(-tc.skew)) }
-	if fc.checked.IsZero() || now.Sub(fc.checked) >= TokenFileStatEvery || now.Before(fc.checked) || (fc.loaded && expired()) {
+	due := fc.checked.IsZero() || now.Sub(fc.checked) >= TokenFileStatEvery || now.Before(fc.checked)
+	expiryRecheck := !due && fc.loaded && expired() && !fc.staleExpired
+	if due || expiryRecheck {
 		fc.checked = now
-		fi, err := os.Stat(tc.filePath)
-		switch {
-		case err != nil || !fi.Mode().IsRegular():
-			*fc = fileCache{checked: now}
-		case !fc.read || !fi.ModTime().Equal(fc.mtime) || fi.Size() != fc.size:
-			if fi.Mode().Perm()&0o077 != 0 && !st.warnedPerm {
-				st.warnedPerm = true
-				p.reg.log.Warn("SecretToken file is readable by group or others; restrict it to 0600",
-					"backend", p.cfg.BackendID, "slot", sc.Name)
-			}
-			tok, exp, hdrs, perr := readTokenFile(tc.filePath)
-			*fc = fileCache{checked: now, read: true, mtime: fi.ModTime(), size: fi.Size()}
-			if perr == nil {
-				fc.loaded, fc.token, fc.expiresAt, fc.headers = true, tok, exp, hdrs
-			} else {
-				p.reg.log.Warn("SecretToken file unusable; slot unavailable", "backend", p.cfg.BackendID,
-					"slot", sc.Name, "error", perr.Error())
-			}
+		changed := p.refreshTokenFile(sc, st, tc.filePath, now)
+		if expiryRecheck && !changed {
+			fc.staleExpired = true
 		}
 	}
 	if !fc.loaded || expired() {
@@ -66,14 +56,61 @@ func (p *Pool) fileToken(sc *SlotConfig, st *slotState) (string, []Header, bool)
 	return fc.token, fc.headers, true
 }
 
-// readTokenFile parses {"access_token":"...","expires_at":"RFC3339|epoch",
-// "headers":{...}}. Errors are secret-free.
-func readTokenFile(path string) (string, time.Time, []Header, error) {
+// refreshTokenFile re-reads the token file when it changed. The file is
+// opened once and inspected through its descriptor, so the checks and the
+// read always see the same file. It reports whether the cache changed.
+func (p *Pool) refreshTokenFile(sc *SlotConfig, st *slotState, path string, now time.Time) bool {
+	fc := &st.file
 	f, err := os.Open(path)
 	if err != nil {
-		return "", time.Time{}, nil, errors.New("token file unreadable")
+		changed := fc.read || fc.loaded
+		*fc = fileCache{checked: now}
+		return changed
 	}
 	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		changed := fc.read || fc.loaded
+		*fc = fileCache{checked: now}
+		return changed
+	}
+	if fc.read && fi.ModTime().Equal(fc.mtime) && fi.Size() == fc.size {
+		return false
+	}
+	if fi.Mode().Perm()&0o077 != 0 && !st.warnedPerm {
+		st.warnedPerm = true
+		p.reg.log.Warn("SecretToken file is readable by group or others; restrict it to 0600",
+			"backend", p.cfg.BackendID, "slot", sc.Name)
+	}
+	*fc = fileCache{checked: now, read: true, mtime: fi.ModTime(), size: fi.Size()}
+	var tok string
+	var exp time.Time
+	var hdrs []Header
+	perr := errors.New("token file exceeds 64 KiB")
+	if fi.Size() <= MaxTokenFileBytes {
+		tok, exp, hdrs, perr = readTokenFile(f, sc.token.header)
+	}
+	if perr == nil {
+		fc.loaded, fc.token, fc.expiresAt, fc.headers = true, tok, exp, hdrs
+	} else {
+		p.reg.log.Warn("SecretToken file unusable; slot unavailable", "backend", p.cfg.BackendID,
+			"slot", sc.Name, "error", perr.Error())
+	}
+	return true
+}
+
+// reservedFileHeaders may never come from a token file: connection
+// management and framing are hop-by-hop or owned by the proxy.
+var reservedFileHeaders = map[string]struct{}{
+	"connection": {}, "keep-alive": {}, "proxy-connection": {}, "proxy-authenticate": {},
+	"proxy-authorization": {}, "te": {}, "trailer": {}, "transfer-encoding": {}, "upgrade": {},
+	"host": {}, "content-length": {}, "content-encoding": {}, "content-type": {},
+}
+
+// readTokenFile parses {"access_token":"...","expires_at":"RFC3339|epoch",
+// "headers":{...}}. tokenHeader (the slot's credential header) and the
+// reserved headers cannot be set by the file. Errors are secret-free.
+func readTokenFile(f io.Reader, tokenHeader string) (string, time.Time, []Header, error) {
 	b, err := io.ReadAll(io.LimitReader(f, MaxTokenFileBytes+1))
 	if err != nil {
 		return "", time.Time{}, nil, errors.New("token file unreadable")
@@ -117,6 +154,9 @@ func readTokenFile(path string) (string, time.Time, []Header, error) {
 	for n, v := range doc.Headers {
 		if !ValidHeaderName(n) || !ValidHeaderValue(v) || len(v) > maxHeaderValueLen {
 			return "", time.Time{}, nil, errors.New("token file headers contain an invalid name or value")
+		}
+		if _, bad := reservedFileHeaders[strings.ToLower(n)]; bad || strings.EqualFold(n, tokenHeader) {
+			return "", time.Time{}, nil, errors.New("token file headers set a reserved or credential header")
 		}
 		names = append(names, n)
 	}

@@ -111,7 +111,8 @@ func TestSecretTokenFileWatch(t *testing.T) {
 	if l.Slot != "file" || headerValue(l, "Authorization") != "Bearer file-tok-1" || headerValue(l, "ChatGPT-Account-Id") != "acct-1" {
 		t.Fatalf("lease %s %v", l.Slot, l.Headers)
 	}
-	if l.Headers[1].Name != "x-static" || l.Headers[2].Name != "ChatGPT-Account-Id" {
+	// File headers come before the configured extra headers (which win).
+	if l.Headers[1].Name != "ChatGPT-Account-Id" || l.Headers[2].Name != "x-static" {
 		t.Fatalf("header order %v", l.Headers)
 	}
 	// Rewritten file: not re-read within 2s, picked up afterwards.
@@ -179,5 +180,59 @@ func TestSecretTokenFileTooLarge(t *testing.T) {
 		SecretToken: &SecretTokenSpec{FilePath: path}}}}, BuildOptions{}))
 	if _, err := p.Acquire(context.Background(), "", 0); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// A file that only sets headers the proxy owns (or the credential header
+// itself) is rejected; configured extra headers win over file headers.
+func TestSecretTokenFileHeaderHygiene(t *testing.T) {
+	e := newEnv()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.json")
+	slot := SlotSpec{Name: "f", Type: TypeSecretToken, SecretToken: &SecretTokenSpec{FilePath: path},
+		ExtraHeaders: []HeaderValueSpec{{Name: "X-Org", Value: "configured"}}}
+	p := e.reg.Bind(mustBuild(t, PoolSpec{Slots: []SlotSpec{slot, staticSlot("byok", "k")}}, BuildOptions{}))
+	for i, hdr := range []string{"Connection", "Transfer-Encoding", "Host", "authorization"} {
+		writeTokenFile(t, path, `{"access_token":"a","headers":{"`+hdr+`":"x"}}`, time.Unix(int64(10+i), 0))
+		e.clk.Advance(TokenFileStatEvery)
+		if l := acquire(t, p, "", 0); l.Slot != "byok" {
+			t.Errorf("file setting %s was accepted", hdr)
+		}
+	}
+	writeTokenFile(t, path, `{"access_token":"a","headers":{"X-Org":"from-file"}}`, time.Unix(100, 0))
+	e.clk.Advance(TokenFileStatEvery)
+	l := acquire(t, p, "", 0)
+	var last string
+	for _, h := range l.Headers {
+		if h.Name == "X-Org" {
+			last = h.Value
+		}
+	}
+	if l.Slot != "f" || last != "configured" {
+		t.Fatalf("slot %s, effective X-Org %q", l.Slot, last)
+	}
+}
+
+// After an expiry-triggered recheck finds the file unchanged, the file is
+// only stat'ed again at the regular interval (no stat per request).
+func TestSecretTokenFileExpiredRecheckThrottled(t *testing.T) {
+	e := newEnv()
+	path := filepath.Join(t.TempDir(), "t.json")
+	writeTokenFile(t, path, `{"access_token":"a","expires_at":"`+e.clk.Now().Add(-time.Minute).Format(time.RFC3339)+`"}`, time.Unix(1, 0))
+	slot := SlotSpec{Name: "f", Type: TypeSecretToken, SecretToken: &SecretTokenSpec{FilePath: path, ClockSkew: "0s"}}
+	p := e.reg.Bind(mustBuild(t, PoolSpec{Slots: []SlotSpec{slot, staticSlot("byok", "k")}}, BuildOptions{}))
+	if l := acquire(t, p, "", 0); l.Slot != "byok" { // loads the expired file
+		t.Fatalf("expired file served")
+	}
+	e.clk.Advance(100 * time.Millisecond)
+	acquire(t, p, "", 0) // expiry recheck: unchanged
+	writeTokenFile(t, path, `{"access_token":"b"}`, time.Unix(2, 0))
+	e.clk.Advance(100 * time.Millisecond)
+	if l := acquire(t, p, "", 0); l.Slot != "byok" {
+		t.Fatal("file re-read on every request after an unchanged expiry recheck")
+	}
+	e.clk.Advance(TokenFileStatEvery)
+	if l := acquire(t, p, "", 0); l.Slot != "f" {
+		t.Fatal("refreshed file not picked up at the stat interval")
 	}
 }

@@ -409,9 +409,11 @@ func (p *Pool) resolve(ctx context.Context, i int, sc *SlotConfig, st *slotState
 	default:
 		return nil, OutcomeExpired, nil
 	}
+	// File-supplied headers come first, so the configured extra headers
+	// win on a conflict.
+	l.Headers = append(l.Headers, tail...)
 	l.Headers = append(l.Headers, sc.extra...)
 	l.Headers = append(l.Headers, sc.extraSecret...)
-	l.Headers = append(l.Headers, tail...)
 	return l, OutcomeOK, nil
 }
 
