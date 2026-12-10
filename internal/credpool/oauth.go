@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -125,6 +126,17 @@ type tokenResult struct {
 	refresh  string
 	lifetime time.Duration
 }
+
+// String implements fmt.Stringer, redacting both tokens.
+func (t tokenResult) String() string {
+	return "tokenResult{Access:" + redacted + " Refresh:" + redacted + " Lifetime:" + t.lifetime.String() + "}"
+}
+
+// GoString redacts under %#v too.
+func (t tokenResult) GoString() string { return t.String() }
+
+// LogValue implements slog.LogValuer.
+func (t tokenResult) LogValue() slog.Value { return slog.StringValue(t.String()) }
 
 // tokenClient returns the no-redirect HTTP client for a token endpoint.
 func (r *Registry) tokenClient(t tlsConfig) (*http.Client, error) {

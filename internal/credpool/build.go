@@ -123,11 +123,9 @@ func (c *Config) Usable() int {
 	return n
 }
 
-// String implements fmt.Stringer (no secrets).
-func (c *Config) String() string {
-	if c == nil {
-		return "Config<nil>"
-	}
+// String implements fmt.Stringer (no secrets). Value receivers make the
+// redactors apply to Config values as well as pointers.
+func (c Config) String() string {
 	names := make([]string, len(c.Slots))
 	for i, s := range c.Slots {
 		names[i] = s.String()
@@ -138,13 +136,10 @@ func (c *Config) String() string {
 }
 
 // GoString redacts under %#v too.
-func (c *Config) GoString() string { return c.String() }
+func (c Config) GoString() string { return c.String() }
 
 // LogValue implements slog.LogValuer.
-func (c *Config) LogValue() slog.Value {
-	if c == nil {
-		return slog.StringValue("none")
-	}
+func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("backend", c.BackendID), slog.Int("slots", len(c.Slots)),
 		slog.Int("usable", c.Usable()), slog.Int("unresolved", len(c.SlotErrors)))
 }
@@ -167,10 +162,7 @@ type SlotConfig struct {
 }
 
 // String implements fmt.Stringer (no secrets).
-func (s *SlotConfig) String() string {
-	if s == nil {
-		return "SlotConfig<nil>"
-	}
+func (s SlotConfig) String() string {
 	fp := s.Fingerprint
 	if len(fp) > 12 {
 		fp = fp[:12]
@@ -184,13 +176,10 @@ func (s *SlotConfig) String() string {
 }
 
 // GoString redacts under %#v too.
-func (s *SlotConfig) GoString() string { return s.String() }
+func (s SlotConfig) GoString() string { return s.String() }
 
 // LogValue implements slog.LogValuer.
-func (s *SlotConfig) LogValue() slog.Value {
-	if s == nil {
-		return slog.StringValue("none")
-	}
+func (s SlotConfig) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("name", s.Name), slog.String("type", s.Type), slog.String("tier", s.Tier),
 		slog.Bool("disabled", s.Disabled), slog.String("unresolved", s.Unresolved))
 }
@@ -225,6 +214,31 @@ type tokenConfig struct {
 	skew      time.Duration
 	filePath  string
 }
+
+// String implements fmt.Stringer, redacting credentials and the tokenURL
+// query.
+func (o oauthConfig) String() string {
+	return fmt.Sprintf("oauthConfig{Grant:%s TokenURL:%s ClientID:%s ClientSecret:%s RefreshToken:%s Scopes:%v AuthStyle:%s Header:%s Skew:%s}",
+		o.grant, redactURL(o.tokenURL), redacted, redacted, redacted, o.scopes, o.authStyle, o.header, o.skew)
+}
+
+// GoString redacts under %#v too.
+func (o oauthConfig) GoString() string { return o.String() }
+
+// LogValue implements slog.LogValuer.
+func (o oauthConfig) LogValue() slog.Value { return slog.StringValue(o.String()) }
+
+// String implements fmt.Stringer, redacting the token.
+func (t tokenConfig) String() string {
+	return fmt.Sprintf("tokenConfig{Header:%s Token:%s ExpiresAt:%s Skew:%s FilePath:%s}",
+		t.header, redacted, t.expiresAt.Format(time.RFC3339), t.skew, t.filePath)
+}
+
+// GoString redacts under %#v too.
+func (t tokenConfig) GoString() string { return t.String() }
+
+// LogValue implements slog.LogValuer.
+func (t tokenConfig) LogValue() slog.Value { return slog.StringValue(t.String()) }
 
 // isTokenChar reports whether c is an RFC 9110 tchar.
 func isTokenChar(c byte) bool {

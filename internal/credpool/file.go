@@ -3,7 +3,9 @@ package credpool
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
@@ -31,6 +33,19 @@ type fileCache struct {
 	expiresAt    time.Time
 	headers      []Header
 }
+
+// String implements fmt.Stringer, redacting the token (headers redact
+// themselves).
+func (f fileCache) String() string {
+	return fmt.Sprintf("fileCache{Loaded:%v Token:%s ExpiresAt:%s Headers:%v}",
+		f.loaded, redacted, f.expiresAt.Format(time.RFC3339), f.headers)
+}
+
+// GoString redacts under %#v too.
+func (f fileCache) GoString() string { return f.String() }
+
+// LogValue implements slog.LogValuer.
+func (f fileCache) LogValue() slog.Value { return slog.StringValue(f.String()) }
 
 // fileToken returns the file-backed token and headers of the slot; ok is
 // false when the file is missing, malformed or expired.

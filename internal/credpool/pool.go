@@ -107,6 +107,16 @@ type slotState struct {
 	warnedPerm bool
 }
 
+// String implements fmt.Stringer without reading the (locked) state: it
+// holds live tokens. slotState embeds a mutex, so only *slotState has it.
+func (st *slotState) String() string { return "slotState{" + redacted + "}" }
+
+// GoString redacts under %#v too.
+func (st *slotState) GoString() string { return st.String() }
+
+// LogValue implements slog.LogValuer.
+func (st *slotState) LogValue() slog.Value { return slog.StringValue(st.String()) }
+
 func stateKey(backend, slot, fp string) string { return backend + "\x00" + slot + "\x00" + fp }
 
 // Pool is the runtime view of one Config.
