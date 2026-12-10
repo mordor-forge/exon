@@ -19,17 +19,17 @@ const (
 
 // fileCache is the parsed state of a standalone SecretToken file.
 type fileCache struct {
-	checked   time.Time // last stat
-	read      bool      // the file at (mtime, size) was read
-	mtime     time.Time
-	size      int64
-	loaded    bool // token is valid (parsed without error)
+	checked time.Time // last stat
+	read    bool      // the file at (mtime, size) was read
+	mtime   time.Time
+	size    int64
+	loaded  bool // token is valid (parsed without error)
 	// staleExpired: an expiry-triggered recheck found the file unchanged,
 	// so further rechecks wait for the regular stat interval.
 	staleExpired bool
-	token     string
-	expiresAt time.Time
-	headers   []Header
+	token        string
+	expiresAt    time.Time
+	headers      []Header
 }
 
 // fileToken returns the file-backed token and headers of the slot; ok is

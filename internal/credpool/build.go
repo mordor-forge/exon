@@ -154,6 +154,7 @@ type SlotConfig struct {
 	Name, Type, Tier string
 	Tenants          []string
 	Disabled         bool
+	refs             []SecretRef // Kubernetes Secret refs read by this slot (names only)
 	CooldownOnStatus []int
 	Unresolved       string // "" when resolved; secret-free reason otherwise
 	Fingerprint      string
@@ -396,24 +397,36 @@ func (f *fingerprint) sum() string {
 }
 
 // slotBuilder resolves the secrets of one slot, recording the first failure.
+// skip (a disabled slot) validates syntax only and resolves nothing.
 type slotBuilder struct {
 	opts       BuildOptions
 	unresolved string
+	skip       bool
+	refs       []SecretRef // Name/Key of every Kubernetes Secret ref resolved
 }
 
 func (b *slotBuilder) raw(field string, ref SecretRef) []byte {
-	if b.unresolved != "" {
+	if b.skip {
 		return nil
 	}
 	if b.opts.Resolve == nil {
-		b.unresolved = field + ": no secret resolver configured"
+		if b.unresolved == "" {
+			b.unresolved = field + ": no secret resolver configured"
+		}
 		return nil
 	}
-	// A relative valueFile is resolved against the config directory by the
-	// resolver (LocalResolver); joining it here too would double it.
+	if ref.Name != "" {
+		b.refs = append(b.refs, SecretRef{Name: ref.Name, Key: ref.Key})
+	}
+	// Every ref is resolved even after a failure, so the resolver sees
+	// (and watches) all of the slot's Secrets; only the first error is
+	// kept. A relative valueFile is resolved against the config directory
+	// by the resolver (LocalResolver); joining it here too would double it.
 	v, err := b.opts.Resolve(ref)
 	if err != nil {
-		b.unresolved = field + ": " + err.Error()
+		if b.unresolved == "" {
+			b.unresolved = field + ": " + err.Error()
+		}
 		return nil
 	}
 	return v
@@ -421,7 +434,7 @@ func (b *slotBuilder) raw(field string, ref SecretRef) []byte {
 
 func (b *slotBuilder) value(field string, ref SecretRef) string {
 	raw := b.raw(field, ref)
-	if b.unresolved != "" {
+	if b.unresolved != "" || b.skip {
 		return ""
 	}
 	v := strings.TrimRight(string(raw), "\r\n")
@@ -470,14 +483,14 @@ func (b *slotBuilder) tls(field string, t *TLSSpec, fp *fingerprint) tlsConfig {
 	switch {
 	case t.CASecretRef != nil:
 		out.caPEM = b.raw(field+".caSecretRef", caRef(*t.CASecretRef))
-	case t.CAFile != "":
+	case t.CAFile != "" && !b.skip:
 		ca, err := os.ReadFile(joinBase(b.opts.BaseDir, t.CAFile))
 		if err != nil && b.unresolved == "" {
 			b.unresolved = field + ".caFile unreadable"
 		}
 		out.caPEM = ca
 	}
-	if b.unresolved == "" && hasCA && !x509.NewCertPool().AppendCertsFromPEM(out.caPEM) {
+	if b.unresolved == "" && !b.skip && hasCA && !x509.NewCertPool().AppendCertsFromPEM(out.caPEM) {
 		b.unresolved = field + ": CA bundle holds no valid PEM certificate"
 	}
 	fp.add("tls", strconv.FormatBool(out.insecure), out.serverName, string(out.caPEM))
@@ -633,7 +646,9 @@ func buildSlot(field string, ss SlotSpec, opts BuildOptions) (*SlotConfig, error
 		extras = append(extras, pendingSecret{h, ref})
 	}
 
-	b := &slotBuilder{opts: opts}
+	// A disabled slot is validated but never resolved: its Secrets need
+	// not exist and are not read.
+	b := &slotBuilder{opts: opts, skip: ss.Disabled}
 	fp := &fingerprint{}
 	fp.add("type", ss.Type)
 	switch ss.Type {
@@ -671,6 +686,7 @@ func buildSlot(field string, ss SlotSpec, opts BuildOptions) (*SlotConfig, error
 		fp.add("extraSecret", e.h.Header, e.h.Prefix+v)
 	}
 	sc.Unresolved = b.unresolved
+	sc.refs = b.refs
 	if sc.Unresolved != "" {
 		// Never keep partially resolved material around.
 		sc.primary, sc.extraSecret = nil, nil
@@ -827,7 +843,7 @@ func (b *slotBuilder) secretToken(field string, s *SecretTokenSpec, fp *fingerpr
 		tc.token = b.value(field+".accessTokenSecretKeyRef", *s.AccessTokenSecretKeyRef)
 		if s.ExpiresAtSecretKeyRef != nil {
 			raw := b.value(field+".expiresAtSecretKeyRef", *s.ExpiresAtSecretKeyRef)
-			if b.unresolved == "" {
+			if b.unresolved == "" && !b.skip {
 				t, ok := parseExpiresAt(strings.TrimSpace(raw))
 				if !ok {
 					b.unresolved = field + ".expiresAtSecretKeyRef: value is not an RFC 3339 timestamp or Unix epoch seconds"
@@ -860,3 +876,7 @@ func parseExpiresAt(s string) (time.Time, bool) {
 	}
 	return time.Time{}, false
 }
+
+// SecretRefs returns the Kubernetes Secret references (name and key only,
+// never values) this slot read while building.
+func (s *SlotConfig) SecretRefs() []SecretRef { return slices.Clone(s.refs) }

@@ -264,15 +264,7 @@ func (l Lease) LogValue() slog.Value {
 func (p *Pool) Acquire(ctx context.Context, tenant string, tried Tried) (*Lease, error) {
 	cfg := p.cfg
 	ev := p.reg.events
-	hasPinned := false
-	if tenant != "" {
-		for _, sc := range cfg.Slots {
-			if !sc.Disabled && slices.Contains(sc.Tenants, tenant) {
-				hasPinned = true
-				break
-			}
-		}
-	}
+	hasPinned := cfg.pinned(tenant)
 	var minWait time.Duration
 	sawCooldown := false
 	for pass := 0; pass < 2; pass++ {
@@ -334,15 +326,7 @@ func (p *Pool) Acquire(ctx context.Context, tenant string, tried Tried) (*Lease,
 // is not cooling down. It never refreshes tokens.
 func (p *Pool) HasEligible(tenant string, tried Tried) bool {
 	cfg := p.cfg
-	hasPinned := false
-	if tenant != "" {
-		for _, sc := range cfg.Slots {
-			if !sc.Disabled && slices.Contains(sc.Tenants, tenant) {
-				hasPinned = true
-				break
-			}
-		}
-	}
+	hasPinned := cfg.pinned(tenant)
 	now := p.reg.now()
 	for pass := 0; pass < 2; pass++ {
 		if pass == 1 && cfg.DisableSharedFallback && hasPinned {
@@ -366,6 +350,21 @@ func (p *Pool) HasEligible(tenant string, tried Tried) bool {
 			if !cooling {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// pinned reports whether tenant has slots of its own. Disabled pinned
+// slots count too: disabling a tenant's key must not silently open the
+// shared slots to it when disableSharedFallback is set.
+func (c *Config) pinned(tenant string) bool {
+	if tenant == "" {
+		return false
+	}
+	for _, sc := range c.Slots {
+		if slices.Contains(sc.Tenants, tenant) {
+			return true
 		}
 	}
 	return false

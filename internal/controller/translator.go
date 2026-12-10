@@ -652,16 +652,22 @@ func credPoolIssues(cfg *credpool.Config, notes []string) string {
 // namespace ns. A Secret that disappears or becomes unreadable keeps its
 // last-known-good value (reported as a slot issue); without one the slot
 // is unavailable while its siblings keep serving.
-func (tr *translation) credResolver(ns, id string, notes *[]string) credpool.Resolver {
+// credKey is the lkgCred key of a credential pool Secret ref.
+func credKey(id string, ref credpool.SecretRef) string { return id + "|" + ref.Name + "|" + ref.Key }
+
+// credResolver resolves credential pool Secret refs of backend id. Fresh
+// values go to fresh; they only become last-known-good once their slot
+// validated (commitCred), so an invalid update never replaces a good copy.
+func (tr *translation) credResolver(ns, id string, notes *[]string, fresh map[string][]byte) credpool.Resolver {
 	return func(ref credpool.SecretRef) ([]byte, error) {
 		if ref.Value != "" || ref.ValueEnv != "" || ref.ValueFile != "" {
 			return nil, errors.New("inline value, valueEnv and valueFile are only supported in standalone mode")
 		}
-		key := id + "|" + ref.Name + "|" + ref.Key
+		key := credKey(id, ref)
 		tr.liveCred[key] = true
 		v, err := tr.secretValue(ns, ref.Name, ref.Key)
 		if err == nil {
-			tr.t.lkgCred[key] = v
+			fresh[key] = v
 			return v, nil
 		}
 		if lkg, ok := tr.t.lkgCred[key]; ok {
@@ -737,9 +743,20 @@ func (tr *translation) buildExternal(eb *v1alpha1.ExternalBackend, id string) (p
 			return nil, fmt.Errorf("credentialPool: %w", err), nil
 		}
 		var notes []string
-		cfg, err := spec.Build(id, credpool.BuildOptions{Resolve: tr.credResolver(eb.Namespace, id, &notes)})
+		fresh := map[string][]byte{}
+		cfg, err := spec.Build(id, credpool.BuildOptions{Resolve: tr.credResolver(eb.Namespace, id, &notes, fresh)})
 		if err != nil {
 			return nil, fmt.Errorf("credentialPool: %w", err), nil
+		}
+		for _, sc := range cfg.Slots {
+			if sc.Unresolved != "" || sc.Disabled {
+				continue
+			}
+			for _, ref := range sc.SecretRefs() {
+				if v, ok := fresh[credKey(id, ref)]; ok {
+					tr.t.lkgCred[credKey(id, ref)] = v
+				}
+			}
 		}
 		// Values served from last-known-good copies keep their slot usable
 		// but must surface as ResolvedRefs=False.
