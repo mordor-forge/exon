@@ -326,14 +326,14 @@ func checkRef(field string, r *SecretRef) error {
 
 func secretHeaderRef(field string, h SecretHeaderSpec) (SecretRef, error) {
 	var ref SecretRef
-	short := h.Value != "" || h.ValueEnv != ""
+	short := h.Value != "" || h.ValueEnv != "" || h.ValueFile != ""
 	switch {
 	case h.SecretKeyRef != nil && short:
-		return ref, fmt.Errorf("%s: set secretKeyRef or value/valueEnv, not both", field)
+		return ref, fmt.Errorf("%s: set secretKeyRef or value/valueEnv/valueFile, not both", field)
 	case h.SecretKeyRef != nil:
 		ref = *h.SecretKeyRef
 	default:
-		ref = SecretRef{Value: h.Value, ValueEnv: h.ValueEnv}
+		ref = SecretRef{Value: h.Value, ValueEnv: h.ValueEnv, ValueFile: h.ValueFile}
 	}
 	if err := checkRef(field+".secretKeyRef", &ref); err != nil {
 		return ref, err
@@ -409,9 +409,8 @@ func (b *slotBuilder) raw(field string, ref SecretRef) []byte {
 		b.unresolved = field + ": no secret resolver configured"
 		return nil
 	}
-	if ref.ValueFile != "" {
-		ref.ValueFile = joinBase(b.opts.BaseDir, ref.ValueFile)
-	}
+	// A relative valueFile is resolved against the config directory by the
+	// resolver (LocalResolver); joining it here too would double it.
 	v, err := b.opts.Resolve(ref)
 	if err != nil {
 		b.unresolved = field + ": " + err.Error()

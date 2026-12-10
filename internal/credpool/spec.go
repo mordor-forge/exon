@@ -107,14 +107,15 @@ type SecretHeaderSpec struct {
 	Header       string     `json:"header"`
 	Prefix       string     `json:"prefix,omitempty"`
 	SecretKeyRef *SecretRef `json:"secretKeyRef,omitempty"`
-	Value        string     `json:"value,omitempty"`    // standalone shorthand == secretKeyRef.value
-	ValueEnv     string     `json:"valueEnv,omitempty"` // standalone shorthand == secretKeyRef.valueEnv
+	Value        string     `json:"value,omitempty"`     // standalone shorthand == secretKeyRef.value
+	ValueEnv     string     `json:"valueEnv,omitempty"`  // standalone shorthand == secretKeyRef.valueEnv
+	ValueFile    string     `json:"valueFile,omitempty"` // standalone shorthand == secretKeyRef.valueFile
 }
 
 // String implements fmt.Stringer, redacting secret values.
 func (h SecretHeaderSpec) String() string {
-	return fmt.Sprintf("SecretHeaderSpec{Header:%s SecretKeyRef:%s Value:%s ValueEnv:%s}",
-		h.Header, refString(h.SecretKeyRef), secretMark(h.Value), h.ValueEnv)
+	return fmt.Sprintf("SecretHeaderSpec{Header:%s SecretKeyRef:%s Value:%s ValueEnv:%s ValueFile:%s}",
+		h.Header, refString(h.SecretKeyRef), secretMark(h.Value), h.ValueEnv, h.ValueFile)
 }
 
 // GoString redacts under %#v too.

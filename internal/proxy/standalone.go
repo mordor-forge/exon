@@ -268,6 +268,14 @@ func headerMod(m *HeaderModifierSpec) *router.HeaderModifier {
 // ToIR converts the config into a router snapshot. Relative file paths are
 // resolved against baseDir.
 func (c *StandaloneConfig) ToIR(baseDir string) (*router.SnapshotIR, error) {
+	// An absolute base keeps every relative path (valueFile, filePath,
+	// caFile ...) independent of the process working directory, so a
+	// relative --config resolves the same way for all of them.
+	abs, err := filepath.Abs(baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("config directory: %w", err)
+	}
+	baseDir = abs
 	ir := &router.SnapshotIR{Backends: map[string]*router.BackendPool{}}
 	for _, t := range c.TLS {
 		cert, err := os.ReadFile(resolvePath(baseDir, t.CertFile))

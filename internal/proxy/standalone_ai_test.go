@@ -138,3 +138,53 @@ backends:
 		t.Fatalf("unknown backend: %v", err)
 	}
 }
+
+// A relative --config resolves valueFile (also the staticHeader shorthand)
+// and secretToken.filePath against the config directory, once.
+func TestStandaloneRelativeConfigCredentialFiles(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "conf")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tok := `{"access_token":"file-token","expires_at":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`
+	for name, body := range map[string]string{
+		"key.txt":    "file-key\n",
+		"short.txt":  "short-key\n",
+		"token.json": tok,
+		"routes.yaml": `listen: {http: "127.0.0.1:0"}
+routes:
+  - name: r
+    rules:
+      - matches: [{path: {type: PathPrefix, value: /}}]
+        backends: [{name: ext}]
+backends:
+  - name: ext
+    endpoints: [{url: "http://127.0.0.1:9"}]
+    credentialPool:
+      slots:
+        - name: ref
+          type: StaticHeader
+          staticHeader: {header: X-Api-Key, secretKeyRef: {valueFile: key.txt}}
+        - name: short
+          type: StaticHeader
+          staticHeader: {header: X-Api-Key, valueFile: short.txt}
+        - name: file
+          type: SecretToken
+          secretToken: {filePath: token.json}
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(sub, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(root)
+	r := &Reloader{Path: filepath.Join("conf", "routes.yaml"), Table: router.NewTable(nil)}
+	if err := r.Reload(); err != nil {
+		t.Fatalf("relative config: %v", err)
+	}
+	cp := r.Table.Load().CredentialPool("ext")
+	if cp == nil || cp.Config().Usable() != 3 {
+		t.Fatalf("credential pool slots not all resolved: %v", cp.Config().SlotErrors)
+	}
+}
