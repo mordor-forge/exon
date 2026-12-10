@@ -460,18 +460,35 @@ type oaStreamChunk struct {
 	Error json.RawMessage `json:"error"`
 }
 
+// maxPendingToolBytes bounds the arguments of parallel tool calls held
+// back until the end of an OpenAI stream (see anEmitter.pending).
+const maxPendingToolBytes = 4 << 20
+
+// pendingTool is a parallel tool call buffered until the stream ends.
+type pendingTool struct {
+	id, name string
+	args     []byte
+}
+
 type anEmitter struct {
-	w        *sseWriter
-	started  bool
-	open     bool
-	kind     string // "text", "thinking", "tool"
-	toolKey  int
-	blocks   int
-	toolBlk  map[int]int
-	id       string
-	model    string
-	finish   string
-	gotFinal bool
+	w       *sseWriter
+	started bool
+	open    bool
+	kind    string // "text", "thinking", "tool"
+	blocks  int
+	// The first tool call streams live into an open tool_use block
+	// (toolKey). Anthropic blocks are sequential while OpenAI may
+	// interleave parallel tool calls, so every other tool call is buffered
+	// (bounded) and emitted as complete blocks before message_delta.
+	hasLive      bool
+	toolKey      int
+	pending      []*pendingTool
+	pendingBy    map[int]*pendingTool
+	pendingBytes int
+	id           string
+	model        string
+	finish       string
+	gotFinal     bool
 }
 
 func (e *anEmitter) emit(event string, o *obj) error { return e.w.frame(event, o.bytes()) }
@@ -513,7 +530,7 @@ func (e *anEmitter) delta(d *obj) error {
 }
 
 func (s *StreamTranslator) openAIToAnthropic(r *sseReader, w *sseWriter) (Usage, error) {
-	e := &anEmitter{w: w, model: s.info.PublicModel, toolBlk: map[int]int{}}
+	e := &anEmitter{w: w, model: s.info.PublicModel, pendingBy: map[int]*pendingTool{}}
 	var u Usage
 	var raw json.RawMessage
 	finish := func() (Usage, error) {
@@ -522,6 +539,20 @@ func (s *StreamTranslator) openAIToAnthropic(r *sseReader, w *sseWriter) (Usage,
 		}
 		if err := e.closeBlock(); err != nil {
 			return u, err
+		}
+		for _, p := range e.pending {
+			if err := e.openBlock("tool", (&obj{}).set("type", "tool_use").set("id", p.id).
+				set("name", p.name).raw("input", json.RawMessage("{}"))); err != nil {
+				return u, err
+			}
+			if len(p.args) > 0 {
+				if err := e.delta((&obj{}).set("type", "input_json_delta").set("partial_json", string(p.args))); err != nil {
+					return u, err
+				}
+			}
+			if err := e.closeBlock(); err != nil {
+				return u, err
+			}
 		}
 		md := (&obj{}).set("type", "message_delta").
 			raw("delta", (&obj{}).set("stop_reason", openAIFinishToAnthropic(e.finish)).
@@ -591,24 +622,45 @@ func (s *StreamTranslator) openAIToAnthropic(r *sseReader, w *sseWriter) (Usage,
 				}
 			}
 			for _, tc := range d.ToolCalls {
-				if _, seen := e.toolBlk[tc.Index]; !seen {
-					e.toolBlk[tc.Index] = e.blocks
+				args := tc.Function.Arguments
+				switch p := e.pendingBy[tc.Index]; {
+				case p != nil:
+					e.pendingBytes += len(args)
+					if e.pendingBytes > maxPendingToolBytes {
+						return u, upErr(ErrUpstreamResponse)
+					}
+					p.args = append(p.args, args...)
+				case !e.hasLive:
+					e.hasLive, e.toolKey = true, tc.Index
 					if err := e.openBlock("tool", (&obj{}).set("type", "tool_use").set("id", tc.ID).
 						set("name", tc.Function.Name).raw("input", json.RawMessage("{}"))); err != nil {
 						return u, err
 					}
-					e.toolKey = tc.Index
-				}
-				if tc.Function.Arguments == "" {
-					continue
-				}
-				if !e.open || e.kind != "tool" || e.toolKey != tc.Index {
-					// Arguments for a block already closed cannot be
-					// placed in Anthropic's sequential block model.
-					continue
-				}
-				if err := e.delta((&obj{}).set("type", "input_json_delta").set("partial_json", tc.Function.Arguments)); err != nil {
-					return u, err
+					if args != "" {
+						if err := e.delta((&obj{}).set("type", "input_json_delta").set("partial_json", args)); err != nil {
+							return u, err
+						}
+					}
+				case tc.Index == e.toolKey:
+					if args == "" {
+						continue
+					}
+					if !e.open || e.kind != "tool" {
+						// Text or reasoning closed the live tool block:
+						// its arguments can no longer be placed.
+						return u, upErr(ErrUpstreamResponse)
+					}
+					if err := e.delta((&obj{}).set("type", "input_json_delta").set("partial_json", args)); err != nil {
+						return u, err
+					}
+				default:
+					e.pendingBytes += len(args)
+					if e.pendingBytes > maxPendingToolBytes {
+						return u, upErr(ErrUpstreamResponse)
+					}
+					p := &pendingTool{id: tc.ID, name: tc.Function.Name, args: []byte(args)}
+					e.pendingBy[tc.Index] = p
+					e.pending = append(e.pending, p)
 				}
 			}
 			if ch.FinishReason != nil && *ch.FinishReason != "" {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -379,5 +380,53 @@ func TestStreamOverlongLine(t *testing.T) {
 		if !errors.As(err, &se) || !se.Upstream {
 			t.Errorf("%v: err %v", p, err)
 		}
+	}
+}
+
+// Interleaved parallel OpenAI tool_calls become complete, sequential
+// Anthropic tool_use blocks: no argument fragment is dropped.
+func TestStreamOpenAIToAnthropicParallelToolCalls(t *testing.T) {
+	tc := func(idx int, extra, args string) string {
+		return sse("", `{"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":`+strconv.Itoa(idx)+extra+`,"function":{`+args+`}}]}}]}`)
+	}
+	up := tc(0, `,"id":"call_a"`, `"name":"a","arguments":""`) +
+		tc(1, `,"id":"call_b"`, `"name":"b","arguments":""`) +
+		tc(0, "", `"arguments":"{\"x\":"`) +
+		tc(1, "", `"arguments":"{\"y\":"`) +
+		tc(0, "", `"arguments":"1}"`) +
+		tc(1, "", `"arguments":"2}"`) +
+		sse("", `{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`) +
+		sse("", "[DONE]")
+	out, _, _, err := runStream(t, AnthropicToOpenAIChat, up)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type block struct{ id, name, args string }
+	var blocks []*block
+	var names []string
+	for _, ev := range sseEvents(t, out) {
+		d := []byte(ev[1])
+		names = append(names, ev[0])
+		switch ev[0] {
+		case "content_block_start":
+			if int(jnum(t, d, "index")) != len(blocks) {
+				t.Fatalf("block index %s", d)
+			}
+			blocks = append(blocks, &block{id: jstr(t, d, "content_block.id"), name: jstr(t, d, "content_block.name")})
+		case "content_block_delta":
+			if int(jnum(t, d, "index")) != len(blocks)-1 {
+				t.Fatalf("delta for a closed block: %s", d)
+			}
+			blocks[len(blocks)-1].args += jstr(t, d, "delta.partial_json")
+		}
+	}
+	if len(blocks) != 2 || *blocks[0] != (block{"call_a", "a", `{"x":1}`}) || *blocks[1] != (block{"call_b", "b", `{"y":2}`}) {
+		for _, b := range blocks {
+			t.Logf("block %+v", *b)
+		}
+		t.Fatalf("tool blocks wrong; events %v", names)
+	}
+	if n := len(names); names[n-2] != "message_delta" || strings.Count(out, "event: content_block_stop") != 2 {
+		t.Fatalf("event order %v", names)
 	}
 }
