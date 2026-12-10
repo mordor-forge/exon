@@ -423,7 +423,9 @@ func (h *Handler) dispatchModel(w http.ResponseWriter, st *requestState, body []
 			switch {
 			case ai.translateErr:
 				st.modelDecision(t.Provider, observability.RouteTranslateError)
-			case out == observability.ReqErr || providerFailed(st.upStatus):
+			case st.truncated && (st.clientCtx.Err() != nil || h.expiredMidStream(st)):
+				// The client left or its token expired: not a provider verdict.
+			case st.truncated || out == observability.ReqErr || providerFailed(st.upStatus):
 				st.modelDecision(t.Provider, observability.RouteUnavailable)
 			default:
 				st.modelDecision(t.Provider, observability.RouteOK)

@@ -45,3 +45,28 @@ func TestModelDecisionOutcomeForUpstreamStatus(t *testing.T) {
 		}
 	}
 }
+
+// A 200 whose body cannot be read (exon answers 502 upstream_error) is an
+// unavailable decision, not ok.
+func TestModelDecisionTruncatedUpstreamBody(t *testing.T) {
+	for _, proto := range []string{"", "OpenAIChatToAnthropic"} {
+		up := newPathObserver(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "4096")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"partial`)
+		})
+		mr := buildModels(t, aimodel.PolicySpec{Routes: []aimodel.RouteSpec{{Name: "m",
+			Match: aimodel.MatchSpec{Model: "m-1"}, Targets: []aimodel.TargetSpec{target("p", "p", proto)}}}})
+		s := newAIStack(t, modelIR(mr, router.RouteRule{}, poolFor(t, "p", up)), nil)
+		_, _, _ = s.do(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"m-1","messages":[{"role":"user","content":"hi"}]}`), jsonHdr())
+		rm := s.metrics.Route("ai", "r", "llm")
+		if rm.ModelRouteDecisionCount("default", "p", "m", observability.RouteOK) != 0 ||
+			rm.ModelRouteDecisionCount("default", "p", "m", observability.RouteUnavailable) != 1 {
+			t.Errorf("%q: truncated body decision ok=%d unavailable=%d", proto,
+				rm.ModelRouteDecisionCount("default", "p", "m", observability.RouteOK),
+				rm.ModelRouteDecisionCount("default", "p", "m", observability.RouteUnavailable))
+		}
+	}
+}
