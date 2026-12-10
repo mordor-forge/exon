@@ -158,6 +158,11 @@ type requestState struct {
 	credFailovers int                               // credential failovers of the current attempt loop
 	credRetry     time.Duration                     // Retry-After of an exhausted pool
 
+	// guard overrides rule.Guard for admission (a model route's primary
+	// target guard); targetGuard is the guard of the current model target
+	// (its onDemand settings govern cold-backend answers).
+	guard, targetGuard *aiguard.Gate
+
 	ai       *aiState              // model-routed request (nil: static routing)
 	respTap  io.Writer             // passive copy of the response body (nil: none)
 	respHook func(dst http.Header) // extra response headers before commit
@@ -428,11 +433,27 @@ func (h *Handler) noEndpoints(st *requestState) loopEnd {
 	return endNoEndpoints
 }
 
-// onDemand reports whether the rule's AIGuardPolicy declares an on-demand
-// backend (cold-backend answers instead of 502 / 503).
-func (h *Handler) onDemand(st *requestState) bool {
-	g := st.rule.Guard
-	return g != nil && g.Config().OnDemand != nil
+// onDemand reports whether the current backend is declared on-demand by an
+// AIGuardPolicy (cold-backend answers instead of 502 / 503).
+func (h *Handler) onDemand(st *requestState) bool { return st.onDemandGuard() != nil }
+
+// guardGate is the AIGuardPolicy that admits the request (nil: none).
+func (st *requestState) guardGate() *aiguard.Gate {
+	if st.guard != nil {
+		return st.guard
+	}
+	return st.rule.Guard
+}
+
+// onDemandGuard is the guard whose onDemand block covers the current
+// backend: the model target's own guard first, then the rule's.
+func (st *requestState) onDemandGuard() *aiguard.Gate {
+	for _, g := range []*aiguard.Gate{st.targetGuard, st.rule.Guard} {
+		if g != nil && g.Config().OnDemand != nil {
+			return g
+		}
+	}
+	return nil
 }
 
 // runAttempts runs the attempt loop of one backend pool (picker) until a

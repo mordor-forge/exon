@@ -52,6 +52,23 @@ type CompiledRule struct {
 type ModelRouter struct {
 	Config  *aimodel.Config
 	pickers map[string]*Picker
+	guards  map[string]*aiguard.Gate
+}
+
+// Guard returns the AIGuardPolicy gate attached to a target backend (nil:
+// none).
+func (m *ModelRouter) Guard(backendID string) *aiguard.Gate { return m.guards[backendID] }
+
+// targetGuardKey is the limiter key of a target guard of rule.
+func targetGuardKey(rule, backendID string) string { return rule + "\x00target\x00" + backendID }
+
+// guardKeys returns the limiter keys of the target guards of rule.
+func (m *ModelRouter) guardKeys(rule string) []string {
+	out := make([]string, 0, len(m.guards))
+	for id := range m.guards {
+		out = append(out, targetGuardKey(rule, id))
+	}
+	return out
 }
 
 // Pickers returns the endpoint pickers of every target backend.
@@ -365,7 +382,7 @@ func CompileWith(ir *SnapshotIR, regs Registries) (*CompiledRouter, error) {
 				cr.Policy = &pol
 				govs = append(govs, pendingGov{cr, pol.Governor})
 			}
-			if rr.Auth != nil || rr.Guard != nil {
+			if rr.Auth != nil || rr.Guard != nil || (rr.ModelRouter != nil && len(rr.TargetGuards) > 0) {
 				gates = append(gates, pendingGate{cr, rr, rulePrefix(rr)})
 			}
 			byKey[rr.Key] = cr
@@ -509,6 +526,17 @@ func CompileWith(ir *SnapshotIR, regs Registries) (*CompiledRouter, error) {
 				guardReg = aiguard.NewRegistry()
 			}
 			g.cr.Guard = guardReg.NewGate(g.cr.Key, g.rr.Guard)
+		}
+		if mr := g.cr.ModelRouter; mr != nil && len(g.rr.TargetGuards) > 0 {
+			if guardReg == nil {
+				guardReg = aiguard.NewRegistry()
+			}
+			mr.guards = map[string]*aiguard.Gate{}
+			for _, id := range mr.Config.BackendIDs() {
+				if cfg := g.rr.TargetGuards[id]; cfg != nil {
+					mr.guards[id] = guardReg.NewGate(targetGuardKey(g.cr.Key, id), cfg)
+				}
+			}
 		}
 	}
 	for ri := range ir.Rules {
@@ -678,6 +706,11 @@ func (t *Table) Apply(ir *SnapshotIR) (*CompiledRouter, error) {
 		}
 		if r.Guard != nil {
 			guards[r.Key] = struct{}{}
+		}
+		if r.ModelRouter != nil {
+			for _, k := range r.ModelRouter.guardKeys(r.Key) {
+				guards[k] = struct{}{}
+			}
 		}
 	}
 	t.auth.Retain(gates)

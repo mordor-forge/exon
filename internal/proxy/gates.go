@@ -116,7 +116,7 @@ func (h *Handler) admitAuth(w http.ResponseWriter, st *requestState, r *http.Req
 // st.tenant. See admit.
 func (h *Handler) admitGuard(w http.ResponseWriter, st *requestState, r *http.Request) (_ *http.Request, release func(), ok bool) {
 	rule := st.rule
-	g := rule.Guard
+	g := st.guardGate()
 	if g == nil {
 		return r, noRelease, true
 	}
@@ -195,8 +195,8 @@ func (h *Handler) guardBodyTooLarge(w http.ResponseWriter, st *requestState) {
 // an on-demand backend with a clean 503 + Retry-After instead of a 502 or
 // a retry storm. It reports whether it wrote the response.
 func (h *Handler) coldBackend(w http.ResponseWriter, st *requestState) bool {
-	g := st.rule.Guard
-	if g == nil || g.Config().OnDemand == nil {
+	g := st.onDemandGuard()
+	if g == nil {
 		return false
 	}
 	d := g.Config().OnDemand.ColdDecision()
@@ -235,7 +235,7 @@ func (b *watchedBody) Err() error {
 
 // watchBody wraps a single-use request body on guarded rules.
 func (h *Handler) watchBody(st *requestState, body io.Reader) io.Reader {
-	if st.rule.Guard == nil {
+	if st.guardGate() == nil {
 		return body
 	}
 	wb := &watchedBody{r: body}

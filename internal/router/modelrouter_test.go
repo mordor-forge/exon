@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mordor-forge/exon/internal/aiguard"
 	"github.com/mordor-forge/exon/internal/aimodel"
 	"github.com/mordor-forge/exon/internal/credpool"
 	"github.com/mordor-forge/exon/pkg/bprg"
@@ -132,5 +133,35 @@ func TestTableKeepsCredentialCooldownsAcrossReloads(t *testing.T) {
 	}
 	if n := tbl.CredentialRegistry().Len(); n != 0 {
 		t.Fatalf("registry Len = %d after removal, want 0", n)
+	}
+}
+
+// Target guards bind per (rule, backend) and their limiters survive reloads.
+func TestTableTargetGuardLimitersSurviveReloads(t *testing.T) {
+	g, err := aiguard.PolicySpec{Concurrency: &aiguard.ConcurrencySpec{MaxInFlight: 1}}.Build("ai/g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := NewTable(bprg.NewPartitionedRegistry(0))
+	for i := 0; i < 2; i++ {
+		ir := modelIR(t)
+		ir.Rules[0].TargetGuards = map[string]*aiguard.Config{"local": g}
+		c, err := tbl.Apply(ir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mr := c.RuleByKey("ai/r/0").ModelRouter
+		if mr.Guard("local") == nil || mr.Guard("ext") != nil {
+			t.Fatal("target guards not bound per backend")
+		}
+		if n := tbl.GuardRegistry().Len(); n != 1 {
+			t.Fatalf("reload %d: %d limiters", i, n)
+		}
+	}
+	if _, err := tbl.Apply(modelIR(t)); err != nil {
+		t.Fatal(err)
+	}
+	if n := tbl.GuardRegistry().Len(); n != 0 {
+		t.Fatalf("removed target guard kept %d limiters", n)
 	}
 }

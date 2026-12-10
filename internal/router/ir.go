@@ -122,6 +122,12 @@ type RouteRule struct {
 	// so a broken policy never exposes the rule's static backends. Every
 	// target backend ID must exist in SnapshotIR.Backends.
 	ModelRouter *aimodel.Config
+	// TargetGuards are the AIGuardPolicies attached to ModelRouter target
+	// backends, keyed by backend ID (a policy that failed to compile is
+	// aiguard.FailClosedConfig). The primary target's guard admits a
+	// request when the rule has no Guard of its own, and a target's
+	// onDemand settings govern its cold-backend answers.
+	TargetGuards map[string]*aiguard.Config
 
 	// Order breaks precedence ties (lower wins); typically route creation
 	// order. Compile falls back to the IR slice order.

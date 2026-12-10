@@ -265,3 +265,38 @@ func findCond(conds []metav1.Condition, typ string) metav1.Condition {
 	}
 	return metav1.Condition{}
 }
+
+// AIGuardPolicies attached to a ModelRouterPolicy's target backends bind
+// to those targets (and count as attached), even though the model-routed
+// rule has no static backendRef to them.
+func TestReconcileModelTargetGuards(t *testing.T) {
+	gpu := &v1alpha1.ExternalBackend{ObjectMeta: meta0("ai", "gpu", t0),
+		Spec: v1alpha1.ExternalBackendSpec{Endpoints: []v1alpha1.ExternalEndpoint{{URL: "http://gpu.example.internal:8000"}}}}
+	cloud := &v1alpha1.ExternalBackend{ObjectMeta: meta0("ai", "cloud", t0),
+		Spec: v1alpha1.ExternalBackendSpec{Endpoints: []v1alpha1.ExternalEndpoint{{URL: "https://api.cloud.example.internal"}}}}
+	route := httpRoute("ai", "llm", "llm.example.internal", t0, ruleSpec{name: "chat", backend: svcRef("", "llm", 80)})
+	gp := guardPolicy("ai", "gpu-guard", t0, 2, v1alpha1.PolicyTargetReference{Group: router.ExonGroup, Kind: router.KindExternalBackend, Name: "gpu"})
+	gp.Spec.OnDemand = &v1alpha1.OnDemandBackendSpec{Enabled: true}
+	h := newHarness(t, gatewayClass(), gateway(), route, service("ai", "llm"), endpointSlice("ai", "llm", "10.0.0.1"), gpu, cloud, gp,
+		modelPolicy("ai", "mr", t0, "default", []v1alpha1.ModelBackendRef{extModelRef("", "gpu"), extModelRef("", "cloud")}, modelTarget("llm", "")))
+	h.reconcile()
+	mr := h.rule("ai/llm/chat").ModelRouter
+	if mr == nil {
+		t.Fatal("model router not attached")
+	}
+	var guarded, open int
+	for _, id := range mr.Config.BackendIDs() {
+		if g := mr.Guard(id); g != nil {
+			guarded++
+			if g.Config().OnDemand == nil {
+				t.Errorf("target %s guard lost onDemand", id)
+			}
+		} else {
+			open++
+		}
+	}
+	if guarded != 1 || open != 1 {
+		t.Fatalf("target guards: %d guarded, %d open", guarded, open)
+	}
+	requireCond(t, "gpu-guard", h.guardConds("ai", "gpu-guard"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+}

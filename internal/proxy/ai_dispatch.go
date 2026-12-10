@@ -229,7 +229,7 @@ func (h *Handler) serveCatalog(w http.ResponseWriter, st *requestState) observab
 // bodyTooLarge answers 413 for a body over the model-routing inspection
 // cap. With an AIGuardPolicy attached it is the guard's verdict.
 func (h *Handler) modelBodyTooLarge(w http.ResponseWriter, st *requestState) observability.RequestOutcome {
-	if st.rule.Guard != nil {
+	if st.guardGate() != nil {
 		h.guardBodyTooLarge(w, st)
 		return st.outcome
 	}
@@ -297,8 +297,13 @@ func (h *Handler) serveModelRequest(w http.ResponseWriter, st *requestState) obs
 	ai.route, ai.public, ai.capture = sel.Route, model, sel.Capture
 
 	// AIGuardPolicy on the buffered body: allowedModels sees the public
-	// model, and a Clamp rewrites the body before any translation.
-	if rule.Guard != nil {
+	// model, and a Clamp rewrites the body before any translation. Without
+	// a rule or route guard, the guard of the route's primary target
+	// backend admits the request.
+	if rule.Guard == nil {
+		st.guard = rule.ModelRouter.Guard(sel.Route.Targets[0].BackendID)
+	}
+	if g := st.guardGate(); g != nil {
 		gin := *r
 		gin.Body = io.NopCloser(bytes.NewReader(body))
 		gin.ContentLength = int64(len(body))
@@ -308,7 +313,7 @@ func (h *Handler) serveModelRequest(w http.ResponseWriter, st *requestState) obs
 			return st.outcome
 		}
 		defer release()
-		if eff := rule.Guard.Config().For(st.tenant); eff != nil && eff.LLM != nil {
+		if eff := g.Config().For(st.tenant); eff != nil && eff.LLM != nil {
 			ai.maxOutput = eff.LLM.MaxOutputTokens
 		}
 		if gr.Body != gin.Body {
@@ -385,6 +390,7 @@ func (h *Handler) dispatchModel(w http.ResponseWriter, st *requestState, body []
 			return observability.ReqDenied
 		}
 		ai.target, ai.req, ai.hasNext = t, up, i+1 < n
+		st.targetGuard = rule.ModelRouter.Guard(t.BackendID)
 		ai.upstreamModel = t.UpstreamModel(ai.public, ai.capture)
 		st.body = up.Body
 		if st.body == nil {

@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -167,5 +168,41 @@ func TestMidStreamFailuresKeepMetrics(t *testing.T) {
 		if !strings.Contains(txt, want) {
 			t.Errorf("metrics lack %s", want)
 		}
+	}
+}
+
+// A backend-attached AIGuardPolicy on a model target admits requests when
+// the rule has no guard of its own, and its onDemand block turns a cold
+// target into 503 + Retry-After.
+func TestModelTargetGuards(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	cold := &router.BackendPool{ID: "gpu", Endpoints: []router.Endpoint{{ID: addr, Scheme: "http", Host: addr, Weight: 1}}}
+	up := &observer{}
+	warm := poolFor(t, "cloud", up)
+	mr := buildModels(t, aimodel.PolicySpec{Routes: []aimodel.RouteSpec{
+		{Name: "local", Match: aimodel.MatchSpec{Model: "local-*"}, Targets: []aimodel.TargetSpec{target("gpu", "gpu", "")}},
+		{Name: "gpt", Match: aimodel.MatchSpec{Model: "gpt-*"}, Targets: []aimodel.TargetSpec{target("cloud", "cloud", "")}},
+	}})
+	onDemand := buildGuard(t, aiguard.PolicySpec{OnDemand: &aiguard.OnDemandSpec{Enabled: true, RetryAfterSeconds: ptr(int32(42))}})
+	allow := buildGuard(t, aiguard.PolicySpec{LLM: &aiguard.LLMSpec{AllowedModels: []string{"gpt-x"}, Action: "Reject"}})
+	s := newAIStack(t, modelIR(mr, router.RouteRule{TargetGuards: map[string]*aiguard.Config{"gpu": onDemand, "cloud": allow}}, cold, warm), nil)
+
+	resp, body, err := s.do(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"local-x"}`), jsonHdr())
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "42" {
+		t.Fatalf("cold on-demand target: %v %v %s", err, resp, body)
+	}
+	if resp, body, _ := s.do(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-y"}`), jsonHdr()); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("primary target guard not enforced: %v %s", resp, body)
+	}
+	if resp, body, _ := s.do(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-x"}`), jsonHdr()); resp.StatusCode != http.StatusOK {
+		t.Fatalf("allowed model: %v %s", resp, body)
+	}
+	if n := up.calls.Load(); n != 1 {
+		t.Fatalf("cloud upstream reached %d times", n)
 	}
 }

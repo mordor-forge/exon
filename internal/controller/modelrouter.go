@@ -2,12 +2,14 @@ package controller
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/mordor-forge/exon/api/v1alpha1"
+	"github.com/mordor-forge/exon/internal/aiguard"
 	"github.com/mordor-forge/exon/internal/aimodel"
 	"github.com/mordor-forge/exon/internal/router"
 )
@@ -30,6 +32,9 @@ type modelRouterState struct {
 	// (the targets are dropped; ResolvedRefs=False).
 	refReason string
 	refMsgs   []string
+	// backends maps each resolved target backend ID to its object, so
+	// AIGuardPolicies attached to that Service / ExternalBackend apply.
+	backends map[string]router.TargetRef
 }
 
 // modelSel carries the resolved ModelRouterPolicy attachments into route
@@ -58,7 +63,7 @@ func (tr *translation) modelRouterPolicies() {
 	for i := range tr.in.ModelRouterPolicies {
 		p := &tr.in.ModelRouterPolicies[i]
 		name := p.Namespace + "/" + p.Name
-		ps := &modelRouterState{obj: p}
+		ps := &modelRouterState{obj: p, backends: map[string]router.TargetRef{}}
 		for _, t := range p.Spec.TargetRefs {
 			ps.targets = append(ps.targets, normalizeModelTarget(p.Namespace, t))
 		}
@@ -72,8 +77,18 @@ func (tr *translation) modelRouterPolicies() {
 						ps.refReason = reason
 					}
 					ps.refMsgs = append(ps.refMsgs, err.Error())
+					return bt, err
 				}
-				return bt, err
+				ns := p.Namespace
+				if ref.Namespace != "" {
+					ns = ref.Namespace
+				}
+				group := ref.Group
+				if ref.Kind == router.KindService {
+					group = ""
+				}
+				ps.backends[bt.ID] = router.TargetRef{Group: group, Kind: ref.Kind, Namespace: ns, Name: ref.Name}
+				return bt, nil
 			})
 		}
 		if err != nil {
@@ -143,6 +158,39 @@ func (tr *translation) attachModelRouter(rr *router.RouteRule, ns, route, sectio
 	ps := sel.states[i]
 	ps.rules = append(ps.rules, rr.Key)
 	rr.ModelRouter = ps.cfg
+	tr.attachTargetGuards(rr, ps)
+}
+
+// attachTargetGuards binds the AIGuardPolicies attached to the model
+// router's target backends (Service / ExternalBackend targetRefs), which
+// static backendRef attachment never sees on a model-routed rule.
+func (tr *translation) attachTargetGuards(rr *router.RouteRule, ps *modelRouterState) {
+	if ps.err != nil {
+		return
+	}
+	gs := tr.gates
+	for _, id := range ps.cfg.BackendIDs() {
+		ref, ok := ps.backends[id]
+		if !ok {
+			continue
+		}
+		gi, ok := gs.guardOwners[ref]
+		if !ok {
+			continue
+		}
+		g := gs.guard[gi]
+		if !slices.Contains(g.rules, rr.Key) {
+			g.rules = append(g.rules, rr.Key)
+		}
+		cfg := g.cfg
+		if cfg == nil {
+			cfg = aiguard.FailClosedConfig(g.obj.Namespace+"/"+g.obj.Name, "AIGuardPolicy is invalid")
+		}
+		if rr.TargetGuards == nil {
+			rr.TargetGuards = map[string]*aiguard.Config{}
+		}
+		rr.TargetGuards[id] = cfg
+	}
 }
 
 func (tr *translation) modelRouterPolicyStatus() {
