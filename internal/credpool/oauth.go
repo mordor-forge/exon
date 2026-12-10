@@ -80,6 +80,9 @@ func (p *Pool) oauthToken(ctx context.Context, sc *SlotConfig, st *slotState) (s
 func (r *Registry) runRefresh(backend string, sc *SlotConfig, st *slotState, f *flight, refresh string, backoff time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), TokenRequestTimeout)
 	defer cancel()
+	// expires_in counts from when the server issued the token, so the
+	// refresh deadline is anchored to the request start, not its end.
+	reqStart := r.now()
 	tok, err := r.fetchToken(ctx, sc.oauth, refresh)
 	now := r.now()
 	warnRotation := false
@@ -87,7 +90,7 @@ func (r *Registry) runRefresh(backend string, sc *SlotConfig, st *slotState, f *
 	if err == nil {
 		skew := min(sc.oauth.skew, tok.lifetime/2)
 		st.accessToken = tok.access
-		st.refreshAt = now.Add(tok.lifetime - skew)
+		st.refreshAt = reqStart.Add(tok.lifetime - skew)
 		st.failUntil = time.Time{}
 		if sc.oauth.grant == "refresh_token" && tok.refresh != "" && tok.refresh != refresh {
 			st.rotated = tok.refresh
