@@ -400,6 +400,7 @@ func (h *Handler) dispatchModel(w http.ResponseWriter, st *requestState, body []
 		}
 		st.lease, st.credPool, st.credTried, st.credTriedBy, st.credFailovers = nil, nil, 0, nil, 0
 		st.hasTOn = false // a t_on sample never spans two targets
+		st.upStatus = 0
 		end, out := h.runAttempts(w, st, rule.ModelRouter.Picker(t.BackendID))
 		if ai.hasNext && canAdvance(ai.cfg, end) {
 			st.modelDecision(t.Provider, observability.RouteFailover)
@@ -409,9 +410,12 @@ func (h *Handler) dispatchModel(w http.ResponseWriter, st *requestState, body []
 		outcome := h.writeLoopEnd(w, st, end, out, true)
 		switch end {
 		case endDone:
-			if ai.translateErr {
+			switch {
+			case ai.translateErr:
 				st.modelDecision(t.Provider, observability.RouteTranslateError)
-			} else {
+			case out == observability.ReqErr || providerFailed(st.upStatus):
+				st.modelDecision(t.Provider, observability.RouteUnavailable)
+			default:
 				st.modelDecision(t.Provider, observability.RouteOK)
 			}
 		case endClientGone, endExpired, endBodyTooLarge:
@@ -423,6 +427,19 @@ func (h *Handler) dispatchModel(w http.ResponseWriter, st *requestState, body []
 	// Unreachable: Build guarantees every route has a target.
 	writeAIError(w, http.StatusServiceUnavailable, "upstream_unavailable", "no upstream target is available", 0)
 	return observability.ReqUnavailable
+}
+
+// providerFailed reports whether a forwarded upstream status means the
+// provider could not serve the request (5xx, rejected credentials, rate
+// limit) rather than a client error such as 400 or 404.
+func providerFailed(status int) bool {
+	switch {
+	case status >= 500:
+		return true
+	case status == http.StatusUnauthorized, status == http.StatusForbidden, status == http.StatusTooManyRequests:
+		return true
+	}
+	return false
 }
 
 // safeHeaderModel reports whether a model name may be echoed in a header.

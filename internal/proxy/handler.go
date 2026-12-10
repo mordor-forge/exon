@@ -125,6 +125,7 @@ type requestState struct {
 	body        []byte    // replayable body (nil when none)
 	stream      io.Reader // single-use body (nil when none or replayable)
 	hasBody     bool
+	upStatus    int     // status of the committed upstream response (0: none)
 	tOn         float64 // pending rebind overhead for the next observation
 	hasTOn      bool
 	attempts    int
@@ -843,6 +844,7 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 		ao, reqOut = observability.AttemptErr, observability.ReqErr
 	}
 	record(oc, ao, true)
+	st.upStatus = resp.StatusCode
 	if st.ai != nil {
 		h.writeAIResponse(w, st, ep, resp, prefix)
 	} else {
