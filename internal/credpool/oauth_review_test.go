@@ -28,3 +28,12 @@ func TestOAuth2RefreshAtAnchoredToRequestStart(t *testing.T) {
 		t.Fatalf("refresh deadline not anchored to request start: %s posts=%d", v, ts.posts.Load())
 	}
 }
+
+// A positive but sub-nanosecond expires_in is not a zero lifetime.
+func TestParseExpiresInSubNanosecond(t *testing.T) {
+	for _, in := range []string{`1e-12`, `"1e-10"`} {
+		if got := parseExpiresIn([]byte(in)); got != defaultTokenLifetime {
+			t.Errorf("%s: %s", in, got)
+		}
+	}
+}

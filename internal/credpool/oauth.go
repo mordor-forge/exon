@@ -290,7 +290,11 @@ func parseExpiresIn(raw json.RawMessage) time.Duration {
 	if f > maxTokenLifetime.Seconds() {
 		return maxTokenLifetime
 	}
-	return time.Duration(f * float64(time.Second))
+	d := time.Duration(f * float64(time.Second))
+	if d <= 0 { // sub-nanosecond: would refresh on every request
+		return defaultTokenLifetime
+	}
+	return d
 }
 
 // errClass returns a coarse, secret-free error description (a *url.Error
