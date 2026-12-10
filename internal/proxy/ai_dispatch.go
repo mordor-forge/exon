@@ -201,11 +201,13 @@ func (h *Handler) serveModel(w http.ResponseWriter, st *requestState) observabil
 func (h *Handler) serveCatalog(w http.ResponseWriter, st *requestState) observability.RequestOutcome {
 	var allowed func(string) bool
 	if g := st.rule.Guard; g != nil {
-		_, release, ok := h.admitGuard(w, st, st.r)
-		if !ok {
+		// The catalog is metadata: it never takes an inference
+		// concurrency slot (or counts as a guard decision), but an
+		// invalid AIGuardPolicy still fails it closed.
+		if g.Config().FailClosed != "" {
+			h.admitGuard(w, st, st.r)
 			return st.outcome
 		}
-		defer release()
 		if eff := g.Config().For(st.tenant); eff != nil && eff.LLM != nil {
 			allowed = eff.LLM.ModelAllowed
 		}
@@ -240,8 +242,14 @@ func (h *Handler) modelBodyTooLarge(w http.ResponseWriter, st *requestState) obs
 // model, admits it through the AIGuardPolicy and dispatches it.
 func (h *Handler) serveModelRequest(w http.ResponseWriter, st *requestState) observability.RequestOutcome {
 	r, rule, ai := st.r, st.rule, st.ai
+	if g := rule.Guard; g != nil && g.Config().FailClosed != "" {
+		// An invalid AIGuardPolicy answers 503 policy_error before the
+		// body is read or any model is resolved.
+		h.admitGuard(w, st, r)
+		return st.outcome
+	}
 	limit := ai.cfg.MaxInspectBodyBytes
-	if g := rule.Guard; g != nil && g.Config().FailClosed == "" {
+	if g := rule.Guard; g != nil {
 		if mb := g.Config().For(st.tenant).MaxBodyBytes; mb > 0 && mb < limit {
 			limit = mb
 		}

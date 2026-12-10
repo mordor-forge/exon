@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mordor-forge/exon/internal/aiguard"
@@ -50,5 +51,79 @@ func TestTranslatedRouteHonoursGuardOutputCap(t *testing.T) {
 				t.Errorf("%s %s: upstream max_tokens %s, want %s (%s)", action, tc.req, got["max_tokens"], tc.want, ub)
 			}
 		}
+	}
+}
+
+// A fail-closed AIGuardPolicy answers 503 policy_error before the body is
+// read, parsed or resolved (no 413 / 400 / 404 leaks the route's shape).
+func TestModelRouteFailClosedGuardAnswersFirst(t *testing.T) {
+	up := &observer{}
+	pool := poolFor(t, "a", up)
+	mr := buildModels(t, aimodel.PolicySpec{MaxInspectBodyBytes: ptr(int64(1024)),
+		Routes: []aimodel.RouteSpec{{Name: "gpt", Match: aimodel.MatchSpec{Model: "gpt-x"}, Targets: []aimodel.TargetSpec{target("p", "a", "")}}}})
+	s := newAIStack(t, modelIR(mr, router.RouteRule{Guard: aiguard.FailClosedConfig("ai/broken", "invalid")}, pool), nil)
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "/v1/chat/completions", strings.Repeat("x", 4096)},
+		{http.MethodPost, "/v1/chat/completions", `not json`},
+		{http.MethodPost, "/v1/chat/completions", `{"model":"unknown"}`},
+		{http.MethodPost, "/v1/chat/completions", `{"messages":[]}`},
+		{http.MethodGet, "/v1/models", ""},
+	} {
+		var rd io.Reader
+		if tc.body != "" {
+			rd = strings.NewReader(tc.body)
+		}
+		resp, body, err := s.do(tc.method, tc.path, rd, jsonHdr())
+		if err != nil || resp.StatusCode != http.StatusServiceUnavailable || errCode(body) != "policy_error" {
+			t.Errorf("%s %s %.20q: %v %v %s", tc.method, tc.path, tc.body, err, resp, body)
+		}
+	}
+	if n := up.calls.Load(); n != 0 {
+		t.Fatalf("upstream reached %d times", n)
+	}
+}
+
+// GET /v1/models is metadata: it is served while every inference slot is
+// taken and never counts as an AIGuardPolicy decision.
+func TestModelCatalogSkipsGuardConcurrency(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	up := &observer{handler: func(w http.ResponseWriter, _ *http.Request) {
+		entered <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}}
+	pool := poolFor(t, "a", up)
+	mr := buildModels(t, aimodel.PolicySpec{Routes: []aimodel.RouteSpec{{Name: "gpt", Match: aimodel.MatchSpec{Model: "gpt-*"},
+		AdvertisedModels: []aimodel.AdvertisedModelSpec{{ID: "gpt-x"}, {ID: "gpt-y"}},
+		Targets:          []aimodel.TargetSpec{target("p", "a", "")}}}})
+	g := buildGuard(t, aiguard.PolicySpec{Concurrency: &aiguard.ConcurrencySpec{MaxInFlight: 1},
+		LLM: &aiguard.LLMSpec{AllowedModels: []string{"gpt-x"}}})
+	s := newAIStack(t, modelIR(mr, router.RouteRule{Guard: g}, pool), nil)
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	done := make(chan int, 1)
+	go func() {
+		resp, _, err := s.do(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-x"}`), jsonHdr())
+		if err != nil {
+			done <- 0
+			return
+		}
+		done <- resp.StatusCode
+	}()
+	<-entered
+	before := strings.Count(metricsText(t, s), "exon_aiguard_decisions_total{")
+	resp, body, err := s.do(http.MethodGet, "/v1/models", nil, nil)
+	if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"gpt-x"`) || strings.Contains(string(body), `"gpt-y"`) {
+		t.Fatalf("catalog under saturation: %v %v %s", err, resp, body)
+	}
+	if after := strings.Count(metricsText(t, s), "exon_aiguard_decisions_total{"); after != before {
+		t.Fatalf("catalog recorded a guard decision (%d -> %d series)", before, after)
+	}
+	unblock()
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("in-flight request: %d", code)
 	}
 }
