@@ -492,6 +492,10 @@ type oaStreamChunk struct {
 // back until the end of an OpenAI stream (see anEmitter.pending).
 const maxPendingToolBytes = 4 << 20
 
+// pendingToolOverhead is charged per buffered tool call on top of its id,
+// name and arguments, so argument-less fan-out is bounded too.
+const pendingToolOverhead = 64
+
 // pendingTool is a parallel tool call buffered until the stream ends.
 type pendingTool struct {
 	id, name string
@@ -654,6 +658,14 @@ func (s *StreamTranslator) openAIToAnthropic(r *sseReader, w *sseWriter) (Usage,
 				switch p := e.pendingBy[tc.Index]; {
 				case p != nil:
 					e.pendingBytes += len(args)
+					if p.id == "" {
+						p.id = tc.ID
+						e.pendingBytes += len(tc.ID)
+					}
+					if p.name == "" {
+						p.name = tc.Function.Name
+						e.pendingBytes += len(tc.Function.Name)
+					}
 					if e.pendingBytes > maxPendingToolBytes {
 						return u, upErr(ErrUpstreamResponse)
 					}
@@ -682,7 +694,7 @@ func (s *StreamTranslator) openAIToAnthropic(r *sseReader, w *sseWriter) (Usage,
 						return u, err
 					}
 				default:
-					e.pendingBytes += len(args)
+					e.pendingBytes += len(args) + len(tc.ID) + len(tc.Function.Name) + pendingToolOverhead
 					if e.pendingBytes > maxPendingToolBytes {
 						return u, upErr(ErrUpstreamResponse)
 					}
