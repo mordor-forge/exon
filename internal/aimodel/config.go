@@ -455,7 +455,7 @@ func buildRoute(rs *RouteSpec, resolve BackendResolver, c *Config) (*Route, erro
 	if len(rs.AdvertisedModels) > maxAdvertised {
 		return nil, fmt.Errorf("advertisedModels allows at most %d entries", maxAdvertised)
 	}
-	owner := rs.Targets[0].Provider
+	owner := r.Targets[0].Provider // first target that resolved
 	for _, a := range rs.AdvertisedModels {
 		if a.ID == "" || len(a.ID) > maxModelLen || !ValidHeaderValue(a.ID) {
 			return nil, fmt.Errorf("advertisedModels id %q is invalid", a.ID)
