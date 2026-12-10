@@ -320,7 +320,13 @@ func (s *StreamTranslator) anthropicToOpenAI(r *sseReader, w *sseWriter) (Usage,
 	e := &oaEmitter{w: w, created: s.info.Created, model: s.info.PublicModel}
 	var raw mergedRaw
 	var u Usage
-	toolIdx := map[int]int{}
+	// tools maps an upstream tool_use block index to its OpenAI tool call.
+	type anTool struct {
+		idx     int
+		input   json.RawMessage // content_block_start input
+		gotArgs bool            // a non-empty partial_json was relayed
+	}
+	tools := map[int]*anTool{}
 	nTools := 0
 	finished := false
 	for {
@@ -361,7 +367,7 @@ func (s *StreamTranslator) anthropicToOpenAI(r *sseReader, w *sseWriter) (Usage,
 			switch cb.Type {
 			case "tool_use":
 				idx := nTools
-				toolIdx[ev.Index] = idx
+				tools[ev.Index] = &anTool{idx: idx, input: bytes.TrimSpace(cb.Input)}
 				nTools++
 				empty := ""
 				if err := e.chunk(oaDelta{ToolCalls: []oaToolCallDelta{{Index: idx, ID: cb.ID, Type: "function",
@@ -393,16 +399,33 @@ func (s *StreamTranslator) anthropicToOpenAI(r *sseReader, w *sseWriter) (Usage,
 				t := d.Thinking
 				delta.ReasoningContent = &t
 			case "input_json_delta":
-				idx, ok := toolIdx[ev.Index]
-				if !ok {
+				tool, ok := tools[ev.Index]
+				if !ok || d.PartialJSON == "" {
 					continue
 				}
+				tool.gotArgs = true
 				a := d.PartialJSON
-				delta.ToolCalls = []oaToolCallDelta{{Index: idx, Function: oaFnDelta{Arguments: &a}}}
+				delta.ToolCalls = []oaToolCallDelta{{Index: tool.idx, Function: oaFnDelta{Arguments: &a}}}
 			default:
 				continue
 			}
 			if err := e.chunk(delta, nil); err != nil {
+				return u, err
+			}
+		case "content_block_stop":
+			// A tool block that streamed no arguments (0-arg tools, or
+			// input given whole in content_block_start) still needs valid
+			// JSON arguments.
+			tool, ok := tools[ev.Index]
+			if !ok || tool.gotArgs {
+				continue
+			}
+			tool.gotArgs = true
+			a := "{}"
+			if isJSONObject(tool.input) && json.Valid(tool.input) {
+				a = string(tool.input)
+			}
+			if err := e.chunk(oaDelta{ToolCalls: []oaToolCallDelta{{Index: tool.idx, Function: oaFnDelta{Arguments: &a}}}}, nil); err != nil {
 				return u, err
 			}
 		case "message_delta":
