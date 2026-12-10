@@ -188,7 +188,14 @@ func (o *obj) raw(k string, v json.RawMessage) *obj {
 	return o
 }
 
-func (o *obj) set(k string, v any) *obj { return o.raw(k, marshal(v)) }
+// set marshals v under k. A nil []json.RawMessage is an empty array, never
+// null: upstreams reject "messages":null or "tools":null.
+func (o *obj) set(k string, v any) *obj {
+	if s, ok := v.([]json.RawMessage); ok && s == nil {
+		return o.raw(k, json.RawMessage("[]"))
+	}
+	return o.raw(k, marshal(v))
+}
 
 func (o *obj) has(k string) bool {
 	for _, ek := range o.keys {

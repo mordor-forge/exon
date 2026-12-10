@@ -65,8 +65,10 @@ func (ai *aiState) applyTarget(out *http.Request) {
 	}
 	if t.Protocol.Translated() {
 		// Translation parses the upstream body: never let it arrive
-		// compressed.
+		// compressed. The outbound body is freshly built JSON.
 		out.Header.Set("Accept-Encoding", "identity")
+		out.Header.Set("Content-Type", "application/json")
+		out.Header.Del("Content-Encoding")
 	}
 	if up.Path != "" {
 		out.URL.Path, out.URL.RawPath = up.Path, ""

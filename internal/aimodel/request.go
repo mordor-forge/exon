@@ -474,7 +474,9 @@ func openAIToAnthropicRequest(f map[string]json.RawMessage, model string, defMax
 			}
 			at = append(at, tb.raw("input_schema", schema).bytes())
 		}
-		o.set("tools", at)
+		if len(at) > 0 {
+			o.set("tools", at)
+		}
 	}
 	tc, err := anthropicToolChoice(f)
 	if err != nil {
@@ -783,7 +785,9 @@ func anthropicToOpenAIRequest(f map[string]json.RawMessage, model string) ([]byt
 			fn.raw("parameters", schema)
 			ot = append(ot, (&obj{}).set("type", "function").raw("function", fn.bytes()).bytes())
 		}
-		o.set("tools", ot)
+		if len(ot) > 0 { // OpenAI rejects an empty tools array
+			o.set("tools", ot)
+		}
 	}
 	if present(f, "tool_choice") {
 		var tc struct {
@@ -1017,7 +1021,14 @@ func openAIToGeminiRequest(f map[string]json.RawMessage) ([]byte, error) {
 		}
 	}
 	if present(f, "reasoning_effort") {
-		gen.raw("thinkingConfig", (&obj{}).set("includeThoughts", true).bytes())
+		var effort string
+		_ = json.Unmarshal(f["reasoning_effort"], &effort)
+		if effort == "none" {
+			// Reasoning explicitly off: a zero thinking budget.
+			gen.raw("thinkingConfig", (&obj{}).set("thinkingBudget", 0).bytes())
+		} else {
+			gen.raw("thinkingConfig", (&obj{}).set("includeThoughts", true).bytes())
+		}
 	}
 	if len(gen.keys) > 0 {
 		o.raw("generationConfig", gen.bytes())
@@ -1041,7 +1052,9 @@ func openAIToGeminiRequest(f map[string]json.RawMessage) ([]byte, error) {
 			}
 			decls = append(decls, d.bytes())
 		}
-		o.set("tools", []json.RawMessage{(&obj{}).set("functionDeclarations", decls).bytes()})
+		if len(decls) > 0 {
+			o.set("tools", []json.RawMessage{(&obj{}).set("functionDeclarations", decls).bytes()})
+		}
 	}
 	if present(f, "tool_choice") {
 		raw := bytes.TrimSpace(f["tool_choice"])
