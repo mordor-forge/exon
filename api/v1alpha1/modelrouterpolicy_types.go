@@ -30,8 +30,9 @@ type ModelsEndpointSpec struct {
 	// Enabled serves the synthesized /v1/models JSON catalog (default true).
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
-	// Path served relative to the matched HTTPRoute path (default
-	// "/v1/models").
+	// Path is the full request path the catalog answers (exact match on
+	// the incoming URL path, default "/v1/models"); it is not relative to
+	// the HTTPRoute match prefix.
 	// +kubebuilder:validation:MaxLength=256
 	// +kubebuilder:validation:Pattern=`^/\S*$`
 	// +optional

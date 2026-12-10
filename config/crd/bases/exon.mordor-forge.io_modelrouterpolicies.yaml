@@ -105,8 +105,9 @@ spec:
                     type: boolean
                   path:
                     description: |-
-                      Path served relative to the matched HTTPRoute path (default
-                      "/v1/models").
+                      Path is the full request path the catalog answers (exact match on
+                      the incoming URL path, default "/v1/models"); it is not relative to
+                      the HTTPRoute match prefix.
                     maxLength: 256
                     pattern: ^/\S*$
                     type: string

@@ -57,7 +57,7 @@ Every incoming request executes in this exact, fail-closed order (extending `SPE
 
 3. ModelRouterPolicy — Catalog & Model Resolution (if attached to matched rule)
    ├─ Fail-closed 503 (`policy_error`) if ModelRouterPolicy failed to compile.
-   ├─ If `modelsEndpoint.enabled` (default true) and GET/HEAD matches `modelsEndpoint.path`:
+   ├─ If `modelsEndpoint.enabled` (default true) and a GET/HEAD path equals `modelsEndpoint.path` (full path, exact match):
    │    Serve synthesized OpenAI-format model list filtered by:
    │      (a) ModelRouterPolicy rule tenant visibility, AND
    │      (b) effective tenant's AIGuardPolicy.llm.allowedModels (if AIGuardPolicy is attached).
@@ -445,7 +445,9 @@ type ModelsEndpointSpec struct {
     // Enabled serves the synthesized /v1/models JSON catalog (default true).
     // +optional
     Enabled *bool `json:"enabled,omitempty"`
-    // Path served relative to the matched HTTPRoute path (default "/v1/models").
+    // Path is the full request path the catalog answers (exact match on the
+    // incoming URL path, default "/v1/models"); not relative to the HTTPRoute
+    // match prefix.
     // +kubebuilder:validation:Pattern=`^/\S*$`
     // +optional
     Path string `json:"path,omitempty"`
@@ -662,7 +664,7 @@ Extend the standalone YAML schema with:
   - New `config/crd/bases/exon.mordor-forge.io_modelrouterpolicies.yaml` (with CEL rules).
   - Update `config/crd/bases/kustomization.yaml`.
 - Update `config/rbac/cluster_role.yaml` to add `modelrouterpolicies` (`get`, `list`, `watch`) and `modelrouterpolicies/status` (`update`, `patch`).
-- **Secret RBAC MUST remain strictly read-only** (`get`, `list`, `watch` in namespaced Role only; zero Secret access in ClusterRole; zero `create`/`update`/`patch` on Secrets anywhere).
+- **Secret RBAC MUST remain strictly read-only**: `get`, `list`, `watch` only, and zero `create`/`update`/`patch`/`delete` on Secrets anywhere. The shipped `config/rbac/cluster_role.yaml` grants these read verbs cluster-wide (the controller watches Secrets referenced from every namespace); deployments running with `--watch-namespace=<ns>` should drop the ClusterRole `secrets` rule and bind the same read-only verbs through a namespaced Role in `<ns>` (see the comment in `cluster_role.yaml`).
 
 ---
 

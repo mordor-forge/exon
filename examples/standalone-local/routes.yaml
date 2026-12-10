@@ -89,8 +89,9 @@ backends:
 
   # A hosted provider with two API keys: while key-1 is rate limited (429,
   # honouring Retry-After) requests fail over to key-2 before anything
-  # reaches the client. Prefer `valueEnv: NAME` or `valueFile: path` over
-  # inline values; the placeholders below only keep the example loadable.
+  # reaches the client. Prefer `valueEnv: NAME` or `valueFile: path` (a
+  # relative path resolves against this file's directory) over inline
+  # values; the placeholders below only keep the example loadable.
   - name: cloud
     endpoints:
       - url: https://api.cloud.example.internal
