@@ -153,9 +153,10 @@ type requestState struct {
 	// Credential pool of the current attempt's backend (nil: none).
 	credPool      *credpool.Pool
 	lease         *credpool.Lease
-	credTried     credpool.Tried // slots that already failed over on credPool
-	credFailovers int
-	credRetry     time.Duration // Retry-After of an exhausted pool
+	credTried     credpool.Tried                    // slots that already failed over on credPool
+	credTriedBy   map[*credpool.Pool]credpool.Tried // credTried of other backends of this request
+	credFailovers int                               // credential failovers of the current attempt loop
+	credRetry     time.Duration                     // Retry-After of an exhausted pool
 
 	ai       *aiState              // model-routed request (nil: static routing)
 	respTap  io.Writer             // passive copy of the response body (nil: none)
@@ -460,6 +461,11 @@ func (h *Handler) runAttempts(w http.ResponseWriter, st *requestState, picker *r
 	var ex router.Exclusion
 	var abortAt time.Time
 	attemptIdx := 0
+	// Credential failovers neither consume the attempt budget nor reset
+	// within this loop; they stay on the backend whose slot cooled down.
+	baseAttempts, credAttempts := st.attempts, 0
+	st.credFailovers = 0
+	var pinned *router.PickedEndpoint
 	for {
 		// The client may have left between attempts (e.g. while an aborted
 		// attempt was being torn down): never start another upstream
@@ -470,7 +476,11 @@ func (h *Handler) runAttempts(w http.ResponseWriter, st *requestState, picker *r
 			}
 			return endClientGone, observability.ReqAbort
 		}
-		ep := picker.Pick(mrand.Float64(), &ex)
+		ep := pinned
+		if ep == nil {
+			ep = picker.Pick(mrand.Float64(), &ex)
+		}
+		pinned = nil
 		if end := h.acquireCredential(st, ep); end != endDone {
 			return end, observability.ReqUnavailable
 		}
@@ -491,7 +501,11 @@ func (h *Handler) runAttempts(w http.ResponseWriter, st *requestState, picker *r
 			attemptIdx++
 			continue
 		case resCredFailover:
-			// Same governor attempt, next credential slot.
+			// Same governor attempt, next credential slot of the same
+			// backend; not a governor retry, so no t_on sample.
+			pinned = ep
+			credAttempts++
+			abortAt, st.hasTOn = time.Time{}, false
 			continue
 		case resTargetFailover:
 			return endTargetFailover, observability.ReqErr
@@ -516,7 +530,7 @@ func (h *Handler) runAttempts(w http.ResponseWriter, st *requestState, picker *r
 			// partition: after the first one allow a single further attempt
 			// rather than paying the timeout once per endpoint.
 			timeoutOK := dialTimeouts == 0 || (dialTimeouts == 1 && st.dialTimeout)
-			if retryTransport && canReplay && timeoutOK && transportFailures < transportBudget && st.attempts < maxAttempts {
+			if retryTransport && canReplay && timeoutOK && transportFailures < transportBudget && st.attempts-baseAttempts-credAttempts < maxAttempts {
 				ex.Add(ep.Index)
 				continue
 			}
@@ -538,7 +552,15 @@ func (h *Handler) acquireCredential(st *requestState, ep *router.PickedEndpoint)
 		pool = st.rt.CredentialPool(ep.Pool.ID)
 	}
 	if pool != st.credPool {
-		st.credPool, st.credTried, st.credFailovers = pool, 0, 0
+		// Another backend of a weighted rule: remember which slots of the
+		// previous pool this request already burnt.
+		if st.credPool != nil {
+			if st.credTriedBy == nil {
+				st.credTriedBy = map[*credpool.Pool]credpool.Tried{}
+			}
+			st.credTriedBy[st.credPool] = st.credTried
+		}
+		st.credPool, st.credTried = pool, st.credTriedBy[pool]
 	}
 	if pool == nil {
 		return endDone
@@ -827,9 +849,13 @@ func (h *Handler) preCommit(st *requestState, resp *http.Response) attemptResult
 			d := pool.Cooldown(l, status, resp.Header.Get("Retry-After"))
 			h.logger().Debug("credential slot cooling down", "route", st.rule.Key, "backend", pool.BackendID(),
 				"slot", l.Slot, "status", status, "cooldown", d)
-			if replayable && st.credFailovers < pool.Config().MaxFailoverAttempts {
+			tried := st.credTried.With(l.Index)
+			// Fail over only when another slot can actually be leased:
+			// otherwise the upstream's own answer (401, 403, 5xx ...) is
+			// worth more to the client than a synthesized 429.
+			if replayable && st.credFailovers < pool.Config().MaxFailoverAttempts && pool.HasEligible(st.tenant, tried) {
 				st.credFailovers++
-				st.credTried = st.credTried.With(l.Index)
+				st.credTried = tried
 				return resCredFailover
 			}
 		}

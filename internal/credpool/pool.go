@@ -329,6 +329,48 @@ func (p *Pool) Acquire(ctx context.Context, tenant string, tried Tried) (*Lease,
 	return nil, ErrUnavailable
 }
 
+// HasEligible reports whether Acquire could still lease a slot not in
+// tried right now: a resolved, enabled, untried slot visible to tenant that
+// is not cooling down. It never refreshes tokens.
+func (p *Pool) HasEligible(tenant string, tried Tried) bool {
+	cfg := p.cfg
+	hasPinned := false
+	if tenant != "" {
+		for _, sc := range cfg.Slots {
+			if !sc.Disabled && slices.Contains(sc.Tenants, tenant) {
+				hasPinned = true
+				break
+			}
+		}
+	}
+	now := p.reg.now()
+	for pass := 0; pass < 2; pass++ {
+		if pass == 1 && cfg.DisableSharedFallback && hasPinned {
+			break
+		}
+		for i, sc := range cfg.Slots {
+			pinned := len(sc.Tenants) > 0
+			if pass == 0 && (!pinned || tenant == "" || !slices.Contains(sc.Tenants, tenant)) {
+				continue
+			}
+			if pass == 1 && pinned {
+				continue
+			}
+			st := p.states[i]
+			if sc.Disabled || sc.Unresolved != "" || st == nil || tried.Has(i) {
+				continue
+			}
+			st.mu.Lock()
+			cooling := st.cooldownUntil.After(now)
+			st.mu.Unlock()
+			if !cooling {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func ceilSecond(d time.Duration) time.Duration {
 	if d <= time.Second {
 		return time.Second

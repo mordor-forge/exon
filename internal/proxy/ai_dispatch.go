@@ -375,7 +375,8 @@ func (h *Handler) dispatchModel(w http.ResponseWriter, st *requestState, body []
 		if st.body == nil {
 			st.body = []byte{}
 		}
-		st.lease, st.credPool, st.credTried, st.credFailovers = nil, nil, 0, 0
+		st.lease, st.credPool, st.credTried, st.credTriedBy, st.credFailovers = nil, nil, 0, nil, 0
+		st.hasTOn = false // a t_on sample never spans two targets
 		end, out := h.runAttempts(w, st, rule.ModelRouter.Picker(t.BackendID))
 		if ai.hasNext && canAdvance(ai.cfg, end) {
 			st.modelDecision(t.Provider, observability.RouteFailover)
