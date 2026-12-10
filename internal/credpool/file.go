@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -76,7 +75,7 @@ func (p *Pool) fileToken(sc *SlotConfig, st *slotState) (string, []Header, bool)
 // read always see the same file. It reports whether the cache changed.
 func (p *Pool) refreshTokenFile(sc *SlotConfig, st *slotState, path string, now time.Time) bool {
 	fc := &st.file
-	f, err := os.Open(path)
+	f, err := openTokenFile(path)
 	if err != nil {
 		changed := fc.read || fc.loaded
 		*fc = fileCache{checked: now}
