@@ -355,12 +355,26 @@ func (p *Pool) HasEligible(tenant string, tried Tried) bool {
 				continue
 			}
 			st.mu.Lock()
-			cooling := st.cooldownUntil.After(now)
+			out := st.cooldownUntil.After(now) || knownUnusable(sc, st, now)
 			st.mu.Unlock()
-			if !cooling {
+			if !out {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// knownUnusable reports whether Acquire would skip the slot without any
+// I/O: a statically expired SecretToken, or an OAuth2 slot in its refresh
+// failure backoff. st.mu must be held.
+func knownUnusable(sc *SlotConfig, st *slotState, now time.Time) bool {
+	switch {
+	case sc.oauth != nil:
+		return st.flight == nil && now.Before(st.failUntil)
+	case sc.token != nil && sc.token.filePath == "":
+		tc := sc.token
+		return !tc.expiresAt.IsZero() && !now.Before(tc.expiresAt.Add(-tc.skew))
 	}
 	return false
 }

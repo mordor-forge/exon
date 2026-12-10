@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 )
 
 // A tenant whose only pinned slot is disabled keeps DisableSharedFallback:
@@ -75,5 +76,28 @@ func TestSlotResolvesEveryRefAfterFailure(t *testing.T) {
 	}
 	if cfg.Slots[0].Unresolved == "" || len(cfg.Slots[0].SecretRefs()) != 3 {
 		t.Fatalf("unresolved=%q refs=%v", cfg.Slots[0].Unresolved, cfg.Slots[0].SecretRefs())
+	}
+}
+
+// HasEligible skips slots Acquire would skip without I/O: a statically
+// expired SecretToken and an OAuth2 slot in refresh-failure backoff. A
+// last-slot upstream failure is then forwarded instead of becoming a
+// credential failover with nothing left to try.
+func TestHasEligibleSkipsExpiredAndBackedOffSlots(t *testing.T) {
+	e := newEnv()
+	past := e.clk.Now().Add(-time.Hour).Format(time.RFC3339)
+	expired := SlotSpec{Name: "expired", Type: TypeSecretToken, SecretToken: &SecretTokenSpec{
+		AccessTokenSecretKeyRef: &SecretRef{Value: "t"}, ExpiresAtSecretKeyRef: &SecretRef{Value: past}}}
+	oauth := refreshSlot("oauth", "https://idp.example.internal/token")
+	p := e.reg.Bind(mustBuild(t, PoolSpec{Slots: []SlotSpec{staticSlot("static", "k"), expired, oauth}}, BuildOptions{}))
+	p.states[2].mu.Lock()
+	p.states[2].failUntil = e.clk.Now().Add(time.Minute)
+	p.states[2].mu.Unlock()
+	if p.HasEligible("", Tried(0).With(0)) {
+		t.Fatal("expired SecretToken or backed-off OAuth2 slot counted as eligible")
+	}
+	e.clk.Advance(2 * time.Minute) // backoff over: the OAuth2 slot may refresh again
+	if !p.HasEligible("", Tried(0).With(0)) {
+		t.Fatal("OAuth2 slot past its backoff not eligible")
 	}
 }
