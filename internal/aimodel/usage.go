@@ -60,6 +60,24 @@ type geminiUsage struct {
 	ThoughtsTokenCount      jint `json:"thoughtsTokenCount"`
 }
 
+// counted reports whether r carries at least one recognized counter.
+func (r *rawUsage) counted() bool {
+	if r.PromptTokens.set || r.CompletionTokens.set || r.TotalTokens.set || r.PromptCacheHit.set ||
+		r.InputTokens.set || r.OutputTokens.set || r.CacheReadInput.set || r.CacheCreationInput.set {
+		return true
+	}
+	return (r.PromptTokensDetails != nil && r.PromptTokensDetails.CachedTokens.set) ||
+		(r.CompletionTokensDetails != nil && r.CompletionTokensDetails.ReasoningTokens.set) ||
+		(r.InputTokensDetails != nil && r.InputTokensDetails.CachedTokens.set) ||
+		(r.OutputTokensDetails != nil && r.OutputTokensDetails.ReasoningTokens.set)
+}
+
+// counted reports whether g carries at least one recognized counter.
+func (g *geminiUsage) counted() bool {
+	return g.PromptTokenCount.set || g.CandidatesTokenCount.set || g.TotalTokenCount.set ||
+		g.CachedContentTokenCount.set || g.ThoughtsTokenCount.set
+}
+
 // preferNonZero returns a when non-zero, else b.
 func preferNonZero(a, b int64) int64 {
 	if a != 0 {
@@ -69,13 +87,14 @@ func preferNonZero(a, b int64) int64 {
 }
 
 // parseUsageObject decodes an OpenAI / DeepSeek / Responses / Anthropic
-// usage object into canonical form.
+// usage object into canonical form. An object without any recognized
+// counter (e.g. "usage":{}) is not usage.
 func parseUsageObject(raw json.RawMessage) (Usage, bool) {
 	if !isJSONObject(raw) {
 		return Usage{}, false
 	}
 	var r rawUsage
-	if json.Unmarshal(raw, &r) != nil {
+	if json.Unmarshal(raw, &r) != nil || !r.counted() {
 		return Usage{}, false
 	}
 	u := Usage{Found: true}
@@ -107,10 +126,11 @@ func parseUsageObject(raw json.RawMessage) (Usage, bool) {
 	return u, true
 }
 
-// parseGeminiUsage decodes usageMetadata into canonical form.
+// parseGeminiUsage decodes usageMetadata into canonical form; an object
+// without any recognized counter is not usage.
 func parseGeminiUsage(raw json.RawMessage) (Usage, geminiUsage, bool) {
 	var g geminiUsage
-	if !isJSONObject(raw) || json.Unmarshal(raw, &g) != nil {
+	if !isJSONObject(raw) || json.Unmarshal(raw, &g) != nil || !g.counted() {
 		return Usage{}, g, false
 	}
 	return Usage{Found: true, Prompt: g.PromptTokenCount.v, Completion: g.CandidatesTokenCount.v + g.ThoughtsTokenCount.v,
