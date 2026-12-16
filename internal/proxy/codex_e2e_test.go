@@ -412,8 +412,7 @@ func TestCodexOAuthE2EResponsesAndChatTranslation(t *testing.T) {
 	}
 
 	// Verify token & quota metrics and zero secret leakage.
-	m := metricsText(t, s)
-	for _, want := range []string{
+	wantMetrics := []string{
 		`exon_oauth_refresh_total{backend="codex",slot="codex-sub",outcome="ok"} 1`,
 		`exon_ai_tokens_total{namespace="ai",route="r",rule="llm",tenant="default",provider="openai-codex",model="openai-codex-chat",kind="prompt"} 600`,
 		`exon_ai_tokens_total{namespace="ai",route="r",rule="llm",tenant="default",provider="openai-codex",model="openai-codex-chat",kind="completion"} 65`,
@@ -421,11 +420,17 @@ func TestCodexOAuthE2EResponsesAndChatTranslation(t *testing.T) {
 		`exon_ai_tokens_total{namespace="ai",route="r",rule="llm",tenant="default",provider="openai-codex",model="openai-codex-chat",kind="reasoning"} 15`,
 		`exon_subscription_quota_used_ratio{backend="codex",slot="codex-sub",window="primary"} 0.12`,
 		`exon_subscription_quota_used_ratio{backend="codex",slot="codex-sub",window="secondary"} 0.345`,
-	} {
-		if !strings.Contains(m, want) {
-			t.Errorf("metrics missing %q\n%s", want, m)
-		}
 	}
+	var m string
+	eventually(t, 2*time.Second, func() bool {
+		m = metricsText(t, s)
+		for _, want := range wantMetrics {
+			if !strings.Contains(m, want) {
+				return false
+			}
+		}
+		return true
+	}, "codex token and quota metrics")
 	leakedSurface := s.logs.String() + m
 	for _, secret := range []string{jwt1, "rt-codex-secret-1", "acct-codex-secret-1"} {
 		if strings.Contains(leakedSurface, secret) {

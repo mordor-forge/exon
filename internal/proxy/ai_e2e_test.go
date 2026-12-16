@@ -349,9 +349,9 @@ func TestPassthroughFidelityAndUsageTap(t *testing.T) {
 	}
 	rm := s.metrics.Route("ai", "r", "llm")
 	for kind, want := range map[string]uint64{"prompt": 2 * 1256, "completion": 2 * 300, "cache_read": 2 * 1200, "reasoning": 2 * 120} {
-		if got := rm.AITokensCount("default", "deepseek", "ds", kind); got != want {
-			t.Fatalf("tokens %s = %d, want %d", kind, got, want)
-		}
+		eventually(t, 2*time.Second, func() bool {
+			return rm.AITokensCount("default", "deepseek", "ds", kind) == want
+		}, "passthrough tokens "+kind)
 	}
 }
 
@@ -463,9 +463,10 @@ func TestTranslateOpenAIToAnthropic(t *testing.T) {
 		t.Fatalf("translated stream:\n%s", all)
 	}
 	rm := s.metrics.Route("ai", "r", "llm")
-	if rm.AITokensCount("default", "anthropic", "claude", "cache_read") != 200 || rm.AITokensCount("default", "anthropic", "claude", "cache_write") != 10 {
-		t.Fatal("cache token metrics missing")
-	}
+	eventually(t, 2*time.Second, func() bool {
+		return rm.AITokensCount("default", "anthropic", "claude", "cache_read") == 200 &&
+			rm.AITokensCount("default", "anthropic", "claude", "cache_write") == 10
+	}, "cache token metrics recorded")
 }
 
 // AT-V03-14: Anthropic clients on an OpenAI-compatible upstream.
