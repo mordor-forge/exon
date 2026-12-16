@@ -28,8 +28,13 @@ func ResponseContentType(_ Protocol, stream bool) string {
 	return "application/json"
 }
 
-// TranslateResponse translates an upstream 2xx non-streaming JSON body.
+// TranslateResponse translates an upstream 2xx non-streaming response body
+// (or, for OpenAIChatToOpenAIResponses, either a Responses JSON object or a
+// full Responses SSE transcript).
 func TranslateResponse(p Protocol, body []byte, info ResponseInfo) ([]byte, Usage, error) {
+	if p == OpenAIChatToOpenAIResponses {
+		return responsesToOpenAIResponse(body, info)
+	}
 	if !isJSONObject(body) || !json.Valid(body) {
 		return nil, Usage{}, ErrUpstreamResponse
 	}
@@ -374,37 +379,69 @@ func upstreamErrorMessage(body []byte) (msg, code string) {
 		}
 	}
 	var env struct {
-		Message string          `json:"message"`
-		Error   json.RawMessage `json:"error"`
+		Message  string          `json:"message"`
+		Code     json.RawMessage `json:"code"`
+		Detail   json.RawMessage `json:"detail"`
+		Error    json.RawMessage `json:"error"`
+		Response *struct {
+			Error json.RawMessage `json:"error"`
+		} `json:"response"`
 	}
 	if !isJSONObject(t) || json.Unmarshal(t, &env) != nil {
 		return "", ""
 	}
-	if et := bytes.TrimSpace(env.Error); len(et) > 0 {
-		if et[0] == '"' {
-			var s string
-			_ = json.Unmarshal(et, &s)
-			return s, ""
-		}
-		var inner struct {
-			Message string          `json:"message"`
-			Type    string          `json:"type"`
-			Code    json.RawMessage `json:"code"`
-			Status  string          `json:"status"`
-		}
-		if json.Unmarshal(et, &inner) == nil {
-			c := inner.Type
-			var cs string
-			if json.Unmarshal(inner.Code, &cs) == nil && cs != "" {
-				c = cs
-			}
-			if c == "" {
-				c = inner.Status
-			}
-			return inner.Message, c
+	if m, c, ok := parseErrorField(env.Error); ok {
+		return m, c
+	}
+	if env.Response != nil {
+		if m, c, ok := parseErrorField(env.Response.Error); ok {
+			return m, c
 		}
 	}
-	return env.Message, ""
+	if env.Message != "" {
+		var cs string
+		_ = json.Unmarshal(env.Code, &cs)
+		return env.Message, cs
+	}
+	if m, c, ok := parseErrorField(env.Detail); ok {
+		return m, c
+	}
+	return "", ""
+}
+
+func parseErrorField(raw json.RawMessage) (msg, code string, ok bool) {
+	et := bytes.TrimSpace(raw)
+	if len(et) == 0 || string(et) == "null" {
+		return "", "", false
+	}
+	if et[0] == '"' {
+		var s string
+		if json.Unmarshal(et, &s) == nil && s != "" {
+			return s, "", true
+		}
+		return "", "", false
+	}
+	var inner struct {
+		Message string          `json:"message"`
+		Type    string          `json:"type"`
+		Code    json.RawMessage `json:"code"`
+		Status  string          `json:"status"`
+	}
+	if json.Unmarshal(et, &inner) != nil {
+		return "", "", false
+	}
+	c := inner.Type
+	var cs string
+	if json.Unmarshal(inner.Code, &cs) == nil && cs != "" {
+		c = cs
+	}
+	if c == "" {
+		c = inner.Status
+	}
+	if inner.Message == "" && c == "" {
+		return "", "", false
+	}
+	return inner.Message, c, true
 }
 
 func errorTypeFor(status int) string {

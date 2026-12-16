@@ -39,6 +39,21 @@ type ModelsEndpointSpec struct {
 	Path string `json:"path,omitempty"`
 }
 
+// QuotaEndpointSpec controls the synthesized subscription quota status
+// endpoint.
+type QuotaEndpointSpec struct {
+	// Enabled serves the synthesized /v1/quota JSON endpoint (default false).
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+	// Path is the full request path the quota endpoint answers (exact match on
+	// the incoming URL path, default "/v1/quota"); it is not relative to
+	// the HTTPRoute match prefix.
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^/\S*$`
+	// +optional
+	Path string `json:"path,omitempty"`
+}
+
 // ModelMatchSpec selects which incoming model/tenant/path requests use a
 // route rule.
 //
@@ -126,7 +141,8 @@ type ModelTargetSpec struct {
 	//   - AnthropicToOpenAIChat: Anthropic messages <-> OpenAI chat completions.
 	//   - OpenAIChatToGemini: OpenAI chat completions <-> Gemini generateContent.
 	//   - OpenAIEmbeddingsToGemini: OpenAI embeddings <-> Gemini embedContent.
-	// +kubebuilder:validation:Enum=Passthrough;OpenAIChatToAnthropic;AnthropicToOpenAIChat;OpenAIChatToGemini;OpenAIEmbeddingsToGemini
+	//   - OpenAIChatToOpenAIResponses: OpenAI chat completions <-> OpenAI Responses API.
+	// +kubebuilder:validation:Enum=Passthrough;OpenAIChatToAnthropic;AnthropicToOpenAIChat;OpenAIChatToGemini;OpenAIEmbeddingsToGemini;OpenAIChatToOpenAIResponses
 	// +kubebuilder:default=Passthrough
 	// +optional
 	Protocol string `json:"protocol,omitempty"`
@@ -200,6 +216,10 @@ type ModelRouterPolicySpec struct {
 	// /v1/models catalog.
 	// +optional
 	ModelsEndpoint *ModelsEndpointSpec `json:"modelsEndpoint,omitempty"`
+	// QuotaEndpoint controls the synthesized GET /v1/quota subscription quota
+	// status endpoint (disabled by default).
+	// +optional
+	QuotaEndpoint *QuotaEndpointSpec `json:"quotaEndpoint,omitempty"`
 	// Routes map incoming JSON model values to ordered upstream targets.
 	// Precedence: exact > longest prefix wildcard (trailing *) > default.
 	// +kubebuilder:validation:MinItems=1

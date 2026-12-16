@@ -15,6 +15,7 @@ import (
 // standalone YAML `routes[].modelRouter`, so both front-ends share Build.
 type PolicySpec struct {
 	ModelsEndpoint            *ModelsEndpointSpec `json:"modelsEndpoint,omitempty"`
+	QuotaEndpoint             *QuotaEndpointSpec  `json:"quotaEndpoint,omitempty"`
 	Routes                    []RouteSpec         `json:"routes"`
 	MaxInspectBodyBytes       *int64              `json:"maxInspectBodyBytes,omitempty"`
 	MaxTargetFailovers        *int32              `json:"maxTargetFailovers,omitempty"`
@@ -25,6 +26,13 @@ type PolicySpec struct {
 
 // ModelsEndpointSpec configures the synthesized GET /v1/models catalog.
 type ModelsEndpointSpec struct {
+	Enabled *bool  `json:"enabled,omitempty"`
+	Path    string `json:"path,omitempty"`
+}
+
+// QuotaEndpointSpec configures the synthesized GET /v1/quota subscription
+// quota status endpoint (disabled by default).
+type QuotaEndpointSpec struct {
 	Enabled *bool  `json:"enabled,omitempty"`
 	Path    string `json:"path,omitempty"`
 }
@@ -97,6 +105,7 @@ const (
 	DefaultMaxTargetFailovers        = 2
 	MaxTargetFailoversLimit          = 4
 	DefaultModelsPath                = "/v1/models"
+	DefaultQuotaPath                 = "/v1/quota"
 	DefaultMaxTokens                 = 4096
 	MaxDefaultMaxTokens              = 1000000
 	maxRoutes                        = 128
@@ -129,6 +138,8 @@ type Config struct {
 	FailClosed                string
 	ModelsEnabled             bool
 	ModelsPath                string
+	QuotaEnabled              bool
+	QuotaPath                 string
 	Routes                    []*Route
 	MaxInspectBodyBytes       int64
 	MaxTargetFailovers        int
@@ -181,7 +192,7 @@ func FailClosedConfig(name, reason string) *Config {
 	if reason == "" {
 		reason = "invalid ModelRouterPolicy"
 	}
-	return &Config{Name: name, FailClosed: reason, ModelsPath: DefaultModelsPath,
+	return &Config{Name: name, FailClosed: reason, ModelsPath: DefaultModelsPath, QuotaPath: DefaultQuotaPath,
 		MaxInspectBodyBytes: DefaultMaxInspectBodyBytes}
 }
 
@@ -300,6 +311,7 @@ func sortedJoin(vs []string) string {
 func (s PolicySpec) Build(name string, resolve BackendResolver) (*Config, error) {
 	c := &Config{
 		Name: name, ModelsEnabled: true, ModelsPath: DefaultModelsPath,
+		QuotaEnabled: false, QuotaPath: DefaultQuotaPath,
 		MaxInspectBodyBytes: DefaultMaxInspectBodyBytes, MaxTargetFailovers: DefaultMaxTargetFailovers,
 		FailoverOnStatus: append([]int(nil), DefaultFailoverOnStatus...), EmitRoutingHeaders: true,
 		PassThroughUnmatchedPaths: s.PassThroughUnmatchedPaths,
@@ -314,6 +326,20 @@ func (s PolicySpec) Build(name string, resolve BackendResolver) (*Config, error)
 			}
 			c.ModelsPath = me.Path
 		}
+	}
+	if qe := s.QuotaEndpoint; qe != nil {
+		if qe.Enabled != nil {
+			c.QuotaEnabled = *qe.Enabled
+		}
+		if qe.Path != "" {
+			if !validPath(qe.Path, 256) {
+				return nil, fmt.Errorf("quotaEndpoint.path %q must be a normalized absolute path", qe.Path)
+			}
+			c.QuotaPath = qe.Path
+		}
+	}
+	if c.ModelsEnabled && c.QuotaEnabled && c.ModelsPath == c.QuotaPath {
+		return nil, fmt.Errorf("modelsEndpoint.path and quotaEndpoint.path must differ when both are enabled (%q)", c.QuotaPath)
 	}
 	if v := s.MaxInspectBodyBytes; v != nil {
 		if *v < MinInspectBodyBytes || *v > MaxInspectBodyBytesLimit {

@@ -118,6 +118,24 @@ spec:
                   match the models endpoint to the HTTPRoute's static backendRefs
                   instead of returning 404. Default false (fail closed).
                 type: boolean
+              quotaEndpoint:
+                description: |-
+                  QuotaEndpoint controls the synthesized GET /v1/quota subscription quota
+                  status endpoint (disabled by default).
+                properties:
+                  enabled:
+                    description: Enabled serves the synthesized /v1/quota JSON endpoint
+                      (default false).
+                    type: boolean
+                  path:
+                    description: |-
+                      Path is the full request path the quota endpoint answers (exact match on
+                      the incoming URL path, default "/v1/quota"); it is not relative to
+                      the HTTPRoute match prefix.
+                    maxLength: 256
+                    pattern: ^/\S*$
+                    type: string
+                type: object
               routes:
                 description: |-
                   Routes map incoming JSON model values to ordered upstream targets.
@@ -303,12 +321,14 @@ spec:
                                 - AnthropicToOpenAIChat: Anthropic messages <-> OpenAI chat completions.
                                 - OpenAIChatToGemini: OpenAI chat completions <-> Gemini generateContent.
                                 - OpenAIEmbeddingsToGemini: OpenAI embeddings <-> Gemini embedContent.
+                                - OpenAIChatToOpenAIResponses: OpenAI chat completions <-> OpenAI Responses API.
                             enum:
                             - Passthrough
                             - OpenAIChatToAnthropic
                             - AnthropicToOpenAIChat
                             - OpenAIChatToGemini
                             - OpenAIEmbeddingsToGemini
+                            - OpenAIChatToOpenAIResponses
                             type: string
                           provider:
                             description: |-

@@ -221,12 +221,19 @@ func TestEnvtestCRDValidation(t *testing.T) {
 							AccessTokenSecretKeyRef: selp("llm-rotated", "access"),
 							ExpiresAtSecretKeyRef:   selp("llm-rotated", "expires-at"), ClockSkew: "0s",
 						}},
+					{Name: "codex-sub", Type: "OAuth2Refresh", Tier: "Subscription", Preset: "OpenAICodex",
+						JWTHeaders: []v1alpha1.JWTHeaderExtraction{{Header: "X-Org", ClaimPath: []string{"org", "id"}}},
+						UsageURL:   "https://chatgpt.com/backend-api/wham/usage",
+						OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+							RefreshTokenSecretKeyRef: sel("codex-oauth", "refresh"),
+						}},
 				},
 			}
 		})},
 		{"model router full", mr(func(s *v1alpha1.ModelRouterPolicySpec) {
 			s.TargetRefs[0].SectionName = str("rule-a")
 			s.ModelsEndpoint = &v1alpha1.ModelsEndpointSpec{Path: "/v1/models"}
+			s.QuotaEndpoint = &v1alpha1.QuotaEndpointSpec{Enabled: ptrTo(true), Path: "/v1/quota"}
 			s.MaxInspectBodyBytes, s.MaxTargetFailovers = i64(1<<20), i32(2)
 			s.FailoverOnStatus = []int32{429, 503}
 			s.Routes = append(s.Routes,
@@ -240,6 +247,15 @@ func TestEnvtestCRDValidation(t *testing.T) {
 						BackendRef: v1alpha1.ModelBackendRef{Group: "exon.mordor-forge.io", Kind: "ExternalBackend", Name: "messages"},
 					}, {
 						Provider: "local", RewriteModel: "$1", BackendRef: v1alpha1.ModelBackendRef{Kind: "Service", Name: "vllm", Namespace: "models", Port: i32(8000)},
+					}},
+				},
+				v1alpha1.ModelRouteRuleSpec{
+					Name:  "codex",
+					Match: v1alpha1.ModelMatchSpec{Model: "openai-codex/*", Paths: []string{"/v1/chat/completions"}},
+					Targets: []v1alpha1.ModelTargetSpec{{
+						Provider: "openai-codex", Protocol: "OpenAIChatToOpenAIResponses", RewriteModel: "$1",
+						PathOverride: "/backend-api/codex/responses", HostOverride: "chatgpt.com",
+						BackendRef: v1alpha1.ModelBackendRef{Group: "exon.mordor-forge.io", Kind: "ExternalBackend", Name: "codex"},
 					}},
 				},
 				v1alpha1.ModelRouteRuleSpec{
@@ -468,6 +484,15 @@ func TestEnvtestCRDValidation(t *testing.T) {
 		{"credential pool maxCooldown above 24h", "must be between 1s and 24h", eb(func(s *v1alpha1.ExternalBackendSpec) {
 			pool(staticSlot("a"))(s)
 			s.CredentialPool.MaxCooldown = "25h"
+		})},
+		{"credential slot unknown preset", "preset", eb(pool(v1alpha1.CredentialSlotSpec{
+			Name: "a", Type: "OAuth2Refresh", Preset: "UnknownPreset",
+			OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+				TokenURL: "https://idp.example.internal/token", ClientID: "c", AuthStyle: "PublicClient",
+				RefreshTokenSecretKeyRef: sel("llm", "refresh"),
+			}}))},
+		{"model router bad quotaEndpoint path", "quotaEndpoint", mr(func(s *v1alpha1.ModelRouterPolicySpec) {
+			s.QuotaEndpoint = &v1alpha1.QuotaEndpointSpec{Enabled: ptrTo(true), Path: "v1/quota"}
 		})},
 	}
 	// An explicit failoverOnStatus: [] (disable status failover) survives

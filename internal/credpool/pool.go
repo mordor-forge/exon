@@ -96,6 +96,7 @@ type slotState struct {
 
 	// OAuth2
 	accessToken    string
+	derivedHeaders []Header
 	refreshAt      time.Time
 	rotated        string // rotated refresh token held in memory
 	warnedRotation bool
@@ -105,6 +106,12 @@ type slotState struct {
 	// SecretToken file mode
 	file       fileCache
 	warnedPerm bool
+
+	// Subscription quota cache and singleflight live fetch
+	quota          *SubscriptionQuota
+	quotaFlight    *quotaFlight
+	quotaFailUntil time.Time
+	quotaLastErr   string
 }
 
 // String implements fmt.Stringer without reading the (locked) state: it
@@ -167,6 +174,9 @@ func (r *Registry) Retain(live []*Pool) {
 		for _, sc := range p.cfg.Slots {
 			if sc.oauth != nil {
 				keepRT[sc.oauth.tls.key()] = struct{}{}
+			}
+			if sc.usageURL != "" {
+				keepRT[sc.quotaTLS().key()] = struct{}{}
 			}
 		}
 	}
@@ -237,20 +247,26 @@ func (t Tried) Has(i int) bool { return i >= 0 && i < 64 && t&(1<<uint(i)) != 0 
 
 // Lease is one acquired slot.
 type Lease struct {
-	Index   int
-	Slot    string
-	Tier    string
-	Headers []Header
+	Index        int
+	Slot         string
+	Tier         string
+	Headers      []Header
+	StripHeaders []string
 
 	cooldownOn []int
 	st         *slotState
 	token      string // OAuth2 access token used (for Invalidate)
+	canRefresh bool
 }
 
 // CooldownOn reports whether status places the leased slot in cooldown.
 func (l *Lease) CooldownOn(status int) bool {
 	return l != nil && slices.Contains(l.cooldownOn, status)
 }
+
+// CanRefresh reports whether the leased slot acquires tokens via OAuth 2.0
+// and supports a transparent 401 invalidate-and-refresh retry.
+func (l *Lease) CanRefresh() bool { return l != nil && l.canRefresh }
 
 // String implements fmt.Stringer (header values redacted).
 func (l Lease) String() string {
@@ -404,18 +420,32 @@ func ceilSecond(d time.Duration) time.Duration {
 // resolve builds the lease of slot i. A non-ok outcome means the slot is
 // skipped; err is only returned when ctx ended.
 func (p *Pool) resolve(ctx context.Context, i int, sc *SlotConfig, st *slotState) (*Lease, string, error) {
-	l := &Lease{Index: i, Slot: sc.Name, Tier: sc.Tier, cooldownOn: sc.CooldownOnStatus, st: st}
+	return p.resolveWithOptions(ctx, i, sc, st, true)
+}
+
+func (p *Pool) resolveWithOptions(ctx context.Context, i int, sc *SlotConfig, st *slotState, includePreset bool) (*Lease, string, error) {
+	l := &Lease{
+		Index:        i,
+		Slot:         sc.Name,
+		Tier:         sc.Tier,
+		StripHeaders: slices.Clone(sc.stripHeaders),
+		cooldownOn:   sc.CooldownOnStatus,
+		st:           st,
+	}
 	var tail []Header
 	switch {
 	case sc.primary != nil:
 		l.Headers = append(l.Headers, *sc.primary)
+		tail = sc.derivedHeaders
 	case sc.oauth != nil:
-		tok, outcome, err := p.oauthToken(ctx, sc, st)
+		tok, hdrs, outcome, err := p.oauthToken(ctx, sc, st)
 		if err != nil || outcome != OutcomeOK {
 			return nil, outcome, err
 		}
 		l.token = tok
+		l.canRefresh = true
 		l.Headers = append(l.Headers, Header{Name: sc.oauth.header, Value: sc.oauth.prefix + tok})
+		tail = hdrs
 	case sc.token != nil && sc.token.filePath != "":
 		tok, hdrs, ok := p.fileToken(sc, st)
 		if !ok {
@@ -429,11 +459,15 @@ func (p *Pool) resolve(ctx context.Context, i int, sc *SlotConfig, st *slotState
 			return nil, OutcomeExpired, nil
 		}
 		l.Headers = append(l.Headers, Header{Name: tc.header, Value: tc.prefix + tc.token})
+		tail = sc.derivedHeaders
 	default:
 		return nil, OutcomeExpired, nil
 	}
-	// File-supplied headers come first, so the configured extra headers
-	// win on a conflict.
+	// Preset defaults, then derived/file headers, then explicit extra
+	// headers so configured extraHeaders / extraSecretHeaders always win.
+	if includePreset {
+		l.Headers = append(l.Headers, sc.presetHeaders...)
+	}
 	l.Headers = append(l.Headers, tail...)
 	l.Headers = append(l.Headers, sc.extra...)
 	l.Headers = append(l.Headers, sc.extraSecret...)
@@ -501,6 +535,7 @@ func (p *Pool) Invalidate(l *Lease) {
 	l.st.mu.Lock()
 	if l.st.accessToken == l.token {
 		l.st.accessToken = ""
+		l.st.derivedHeaders = nil
 		l.st.refreshAt = time.Time{}
 	}
 	l.st.mu.Unlock()

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"github.com/mordor-forge/exon/internal/credpool"
 	"github.com/mordor-forge/exon/internal/observability"
 	"github.com/mordor-forge/exon/internal/router"
 )
@@ -56,6 +57,42 @@ func CredentialSource(t *router.Table) func() []observability.CredentialSample {
 		for _, p := range t.Load().CredentialPools() {
 			for _, s := range p.CooldownStates() {
 				out = append(out, observability.CredentialSample{Backend: p.BackendID(), Slot: s.Slot, Active: s.CoolingDown})
+			}
+		}
+		return out
+	}
+}
+
+// QuotaSource lists the latest observed subscription quota windows of every
+// credential slot in the table's current snapshot (exon_subscription_quota_*).
+func QuotaSource(t *router.Table) func() []observability.QuotaWindowSample {
+	return func() []observability.QuotaWindowSample {
+		var out []observability.QuotaWindowSample
+		for _, p := range t.Load().CredentialPools() {
+			for _, sq := range p.QuotaSnapshots() {
+				if sq.Quota == nil {
+					continue
+				}
+				appendWin := func(name string, w *credpool.QuotaWindow) {
+					if w == nil {
+						return
+					}
+					s := observability.QuotaWindowSample{
+						Backend:   sq.Backend,
+						Slot:      sq.Slot,
+						Window:    name,
+						UsedRatio: w.UsedPercent / 100.0,
+					}
+					if w.WindowMinutes != nil {
+						s.WindowSeconds = float64(*w.WindowMinutes) * 60
+					}
+					if w.ResetAtUnix != nil {
+						s.ResetUnix = float64(*w.ResetAtUnix)
+					}
+					out = append(out, s)
+				}
+				appendWin(observability.QuotaWindowPrimary, sq.Quota.Primary)
+				appendWin(observability.QuotaWindowSecondary, sq.Quota.Secondary)
 			}
 		}
 		return out

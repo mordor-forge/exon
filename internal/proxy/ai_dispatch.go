@@ -12,6 +12,7 @@ import (
 
 	"github.com/mordor-forge/exon/internal/aiguard"
 	"github.com/mordor-forge/exon/internal/aimodel"
+	"github.com/mordor-forge/exon/internal/credpool"
 	"github.com/mordor-forge/exon/internal/observability"
 	"github.com/mordor-forge/exon/internal/router"
 )
@@ -55,6 +56,12 @@ type aiState struct {
 // protocols, an uncompressed response.
 func (ai *aiState) applyTarget(out *http.Request) {
 	t, up := ai.target, ai.req
+	if t.Protocol == aimodel.OpenAIChatToOpenAIResponses {
+		// Upstream Responses requests always stream SSE, so override any
+		// client Accept header (e.g. application/json or */*); explicit
+		// target extraHeaders below can still override it if configured.
+		out.Header.Set("Accept", "text/event-stream")
+	}
 	for _, hd := range t.ExtraHeaders {
 		out.Header.Set(hd.Name, hd.Value)
 	}
@@ -190,6 +197,8 @@ func (h *Handler) serveModel(w http.ResponseWriter, st *requestState) observabil
 	switch {
 	case cfg.ModelsEnabled && (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == cfg.ModelsPath:
 		return h.serveCatalog(w, st)
+	case cfg.QuotaEnabled && (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == cfg.QuotaPath:
+		return h.serveQuota(w, st)
 	case isWriteMethod(r.Method):
 		return h.serveModelRequest(w, st)
 	case cfg.PassThroughUnmatchedPaths:
@@ -417,7 +426,8 @@ func (h *Handler) dispatchModel(w http.ResponseWriter, st *requestState, body []
 		if st.body == nil {
 			st.body = []byte{}
 		}
-		st.lease, st.credPool, st.credTried, st.credTriedBy, st.credFailovers = nil, nil, 0, nil, 0
+		st.lease, st.credPool, st.credTried, st.credTriedBy, st.credRefreshed, st.credRefreshedBy, st.credFailovers = nil, nil, 0, nil, 0, nil, 0
+		st.quota = nil
 		st.hasTOn = false // a t_on sample never spans two targets
 		st.upStatus = 0
 		end, out := h.runAttempts(w, st, rule.ModelRouter.Picker(t.BackendID))
@@ -502,6 +512,33 @@ func cacheHeaders(dst http.Header, u aimodel.Usage) {
 	dst.Set("X-Exon-Cache-Write-Tokens", strconv.FormatInt(u.CacheWrite, 10))
 }
 
+// quotaHeaders sets secret-free normalized subscription quota headers.
+func quotaHeaders(dst http.Header, q *credpool.SubscriptionQuota) {
+	if q == nil {
+		return
+	}
+	if q.PlanType != "" && len(q.PlanType) <= 128 && aimodel.ValidHeaderValue(q.PlanType) {
+		dst.Set("X-Exon-Quota-Plan", q.PlanType)
+	}
+	if summary := q.FormatCompactMeter(); summary != "" && len(summary) <= 256 && aimodel.ValidHeaderValue(summary) {
+		dst.Set("X-Exon-Quota-Summary", summary)
+	}
+	setWindow := func(prefix string, w *credpool.QuotaWindow) {
+		if w == nil {
+			return
+		}
+		if w.Label != "" && len(w.Label) <= 32 && aimodel.ValidHeaderValue(w.Label) {
+			dst.Set("X-Exon-Quota-"+prefix+"-Window", w.Label)
+		}
+		dst.Set("X-Exon-Quota-"+prefix+"-Used-Percent", strconv.FormatFloat(w.UsedPercent, 'f', -1, 64))
+		if w.ResetAtUnix != nil {
+			dst.Set("X-Exon-Quota-"+prefix+"-Reset-At", strconv.FormatUint(*w.ResetAtUnix, 10))
+		}
+	}
+	setWindow("Primary", q.Primary)
+	setWindow("Secondary", q.Secondary)
+}
+
 func mediaType(ct string) string {
 	mt, _, err := mime.ParseMediaType(ct)
 	if err != nil {
@@ -546,6 +583,9 @@ func (h *Handler) writeAIResponse(w http.ResponseWriter, st *requestState, ep *r
 		}
 		dst.Set("Content-Length", strconv.Itoa(len(out)))
 		st.routingHeaders(dst)
+		if ai.cfg.EmitRoutingHeaders {
+			quotaHeaders(dst, st.quota)
+		}
 		h.responseHeaders(dst, st, ep)
 		w.WriteHeader(resp.StatusCode)
 		if _, err := w.Write(out); err != nil {
@@ -562,6 +602,9 @@ func (h *Handler) writeAIResponse(w http.ResponseWriter, st *requestState, ep *r
 		dst.Set("Cache-Control", "no-cache")
 		dst.Set("X-Content-Type-Options", "nosniff")
 		st.routingHeaders(dst)
+		if ai.cfg.EmitRoutingHeaders {
+			quotaHeaders(dst, st.quota)
+		}
 		h.responseHeaders(dst, st, ep)
 		w.WriteHeader(resp.StatusCode)
 		_ = rc.Flush()
@@ -621,6 +664,7 @@ func (h *Handler) writeAIResponse(w http.ResponseWriter, st *requestState, ep *r
 	st.routingHeaders(dst)
 	if ai.cfg.EmitRoutingHeaders {
 		cacheHeaders(dst, u)
+		quotaHeaders(dst, st.quota)
 	}
 	h.responseHeaders(dst, st, ep)
 	w.WriteHeader(resp.StatusCode)
@@ -639,6 +683,9 @@ func (h *Handler) upstreamAIError(w http.ResponseWriter, st *requestState, ep *r
 	st.respHook = nil
 	writeAIErrorWith(w, http.StatusBadGateway, code, msg, 0, func(hd http.Header) {
 		st.routingHeaders(hd)
+		if st.ai.cfg.EmitRoutingHeaders {
+			quotaHeaders(hd, st.quota)
+		}
 		h.responseHeaders(hd, st, ep)
 	})
 }
@@ -688,6 +735,7 @@ func (h *Handler) writePassthrough(w http.ResponseWriter, st *requestState, ep *
 		st.routingHeaders(dst)
 		if ai.cfg.EmitRoutingHeaders {
 			cacheHeaders(dst, usage)
+			quotaHeaders(dst, st.quota)
 		}
 	}
 	// Usage seen before a mid-stream abort (e.g. message_start input and

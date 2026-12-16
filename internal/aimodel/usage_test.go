@@ -94,10 +94,10 @@ func TestSSETapAnthropicAndGemini(t *testing.T) {
 
 func TestSSETapBoundsLongLines(t *testing.T) {
 	tap := NewSSETap()
-	huge := "data: {\"usage\":{\"prompt_tokens\":999},\"pad\":\"" + strings.Repeat("x", 70<<10) + "\"}\n"
+	huge := "data: {\"usage\":{\"prompt_tokens\":999},\"pad\":\"" + strings.Repeat("x", maxTapLine+(10<<10)) + "\"}\n"
 	_, _ = tap.Write([]byte(huge))
 	if tap.Usage().Found {
-		t.Error("a line over 64 KiB must be skipped")
+		t.Error("a line over maxTapLine must be skipped")
 	}
 	if cap(tap.line) > 2*maxTapLine {
 		t.Errorf("tap retained %d bytes", cap(tap.line))
@@ -105,5 +105,21 @@ func TestSSETapBoundsLongLines(t *testing.T) {
 	_, _ = tap.Write([]byte("data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n"))
 	if got := tap.Usage(); got.Prompt != 3 || got.Completion != 1 {
 		t.Errorf("tap did not recover after a long line: %+v", got)
+	}
+}
+
+func TestSSETapLargeResponsesCompleted(t *testing.T) {
+	// Responses API response.completed frames often exceed 64 KiB when they
+	// carry full output items and encrypted reasoning payloads.
+	enc := strings.Repeat("A", 120<<10)
+	frame := "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_big\"," +
+		"\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"" + enc + "\"}]," +
+		"\"usage\":{\"input_tokens\":1500,\"input_tokens_details\":{\"cached_tokens\":1200}," +
+		"\"output_tokens\":80,\"output_tokens_details\":{\"reasoning_tokens\":30}}}}\n\n"
+	tap := NewSSETap()
+	feedRandom(tap, frame, rand.New(rand.NewPCG(9, 11)))
+	want := Usage{Prompt: 1500, Completion: 80, CacheRead: 1200, Reasoning: 30, Found: true}
+	if got := tap.Usage(); got != want {
+		t.Errorf("large responses completed tap = %+v, want %+v", got, want)
 	}
 }

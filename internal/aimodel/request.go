@@ -70,7 +70,7 @@ func BuildRequestWith(t *Target, body []byte, publicModel, capture string, opts 
 	switch t.Protocol {
 	case Passthrough:
 		return buildPassthrough(t, body, upstream)
-	case OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, OpenAIEmbeddingsToGemini:
+	case OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, OpenAIEmbeddingsToGemini, OpenAIChatToOpenAIResponses:
 	default:
 		return nil, invalidRequest("unsupported protocol")
 	}
@@ -113,6 +113,10 @@ func BuildRequestWith(t *Target, body []byte, publicModel, capture string, opts 
 			}
 			req.Path, err = geminiPath(upstream, method)
 		}
+	case OpenAIChatToOpenAIResponses:
+		req.Body, err = openAIToResponsesRequest(fields, upstream, isCodexResponsesTarget(t))
+		req.Path = openAIResponsesPath
+		req.SetHeaders = append(req.SetHeaders, acceptSSE)
 	}
 	if err != nil {
 		return nil, err
@@ -203,6 +207,7 @@ func present(m map[string]json.RawMessage, k string) bool {
 type oaMessage struct {
 	Role             string          `json:"role"`
 	Content          json.RawMessage `json:"content"`
+	Refusal          string          `json:"refusal,omitempty"`
 	Name             string          `json:"name,omitempty"`
 	ToolCalls        []oaToolCall    `json:"tool_calls,omitempty"`
 	ToolCallID       string          `json:"tool_call_id,omitempty"`
@@ -222,8 +227,10 @@ type oaToolCall struct {
 type oaPart struct {
 	Type     string `json:"type"`
 	Text     string `json:"text"`
+	Refusal  string `json:"refusal"`
 	ImageURL *struct {
-		URL string `json:"url"`
+		URL    string `json:"url"`
+		Detail string `json:"detail,omitempty"`
 	} `json:"image_url"`
 	CacheControl json.RawMessage `json:"cache_control"`
 }
@@ -234,6 +241,7 @@ type oaTool struct {
 		Name        string          `json:"name"`
 		Description string          `json:"description"`
 		Parameters  json.RawMessage `json:"parameters"`
+		Strict      json.RawMessage `json:"strict"`
 	} `json:"function"`
 }
 
@@ -1028,7 +1036,7 @@ func openAIToGeminiRequest(f map[string]json.RawMessage) ([]byte, error) {
 		case "json_schema":
 			gen.set("responseMimeType", "application/json")
 			if rf.JSONSchema != nil && !isNullRaw(rf.JSONSchema.Schema) {
-				gen.raw("responseSchema", rf.JSONSchema.Schema)
+				gen.raw("responseSchema", sanitizeGeminiSchema(rf.JSONSchema.Schema))
 			}
 		default:
 			return nil, invalidRequest("response_format type %q is not supported", rf.Type)
@@ -1062,7 +1070,7 @@ func openAIToGeminiRequest(f map[string]json.RawMessage) ([]byte, error) {
 				d.set("description", t.Function.Description)
 			}
 			if !isNullRaw(t.Function.Parameters) {
-				d.raw("parameters", t.Function.Parameters)
+				d.raw("parameters", sanitizeGeminiSchema(t.Function.Parameters))
 			}
 			decls = append(decls, d.bytes())
 		}

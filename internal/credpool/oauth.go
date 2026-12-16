@@ -30,25 +30,26 @@ const (
 
 // flight is one in-progress token refresh shared by concurrent callers.
 type flight struct {
-	done  chan struct{}
-	token string
-	err   error
+	done    chan struct{}
+	token   string
+	headers []Header
+	err     error
 }
 
-// oauthToken returns a valid access token for the slot, refreshing it
-// (singleflight) when cold or within refreshSkew of expiry. outcome is
-// OutcomeOK or OutcomeOAuthError; err is only ctx's error.
-func (p *Pool) oauthToken(ctx context.Context, sc *SlotConfig, st *slotState) (string, string, error) {
+// oauthToken returns a valid access token and derived JWT headers for the
+// slot, refreshing it (singleflight) when cold or within refreshSkew of
+// expiry. outcome is OutcomeOK or OutcomeOAuthError; err is only ctx's error.
+func (p *Pool) oauthToken(ctx context.Context, sc *SlotConfig, st *slotState) (string, []Header, string, error) {
 	st.mu.Lock()
 	now := p.reg.now()
 	if st.accessToken != "" && now.Before(st.refreshAt) {
-		t := st.accessToken
+		t, hdrs := st.accessToken, st.derivedHeaders
 		st.mu.Unlock()
-		return t, OutcomeOK, nil
+		return t, hdrs, OutcomeOK, nil
 	}
 	if st.flight == nil && now.Before(st.failUntil) {
 		st.mu.Unlock()
-		return "", OutcomeOAuthError, nil
+		return "", nil, OutcomeOAuthError, nil
 	}
 	f := st.flight
 	if f == nil {
@@ -68,12 +69,12 @@ func (p *Pool) oauthToken(ctx context.Context, sc *SlotConfig, st *slotState) (s
 	select {
 	case <-f.done:
 	case <-ctx.Done():
-		return "", "", ctx.Err()
+		return "", nil, "", ctx.Err()
 	}
 	if f.err != nil {
-		return "", OutcomeOAuthError, nil
+		return "", nil, OutcomeOAuthError, nil
 	}
-	return f.token, OutcomeOK, nil
+	return f.token, f.headers, OutcomeOK, nil
 }
 
 // runRefresh performs one token request on a detached context and
@@ -85,13 +86,30 @@ func (r *Registry) runRefresh(backend string, sc *SlotConfig, st *slotState, f *
 	// refresh deadline is anchored to the request start, not its end.
 	reqStart := r.now()
 	tok, err := r.fetchToken(ctx, sc.oauth, refresh)
+	var derived []Header
+	var lifetime time.Duration
+	if err == nil {
+		var jwtExp time.Time
+		derived, jwtExp, err = extractJWT(tok.access, sc.jwtHeaders)
+		if err == nil {
+			lifetime = tok.lifetime
+			if !tok.explicitLifetime && !jwtExp.IsZero() {
+				if rem := jwtExp.Sub(reqStart); rem > 0 {
+					lifetime = min(rem, maxTokenLifetime)
+				} else {
+					lifetime = 0
+				}
+			}
+		}
+	}
 	now := r.now()
 	warnRotation := false
 	st.mu.Lock()
 	if err == nil {
-		skew := min(sc.oauth.skew, tok.lifetime/2)
+		skew := min(sc.oauth.skew, lifetime/2)
 		st.accessToken = tok.access
-		st.refreshAt = reqStart.Add(tok.lifetime - skew)
+		st.derivedHeaders = derived
+		st.refreshAt = reqStart.Add(lifetime - skew)
 		st.failUntil = time.Time{}
 		if sc.oauth.grant == "refresh_token" && tok.refresh != "" && tok.refresh != refresh {
 			st.rotated = tok.refresh
@@ -100,8 +118,9 @@ func (r *Registry) runRefresh(backend string, sc *SlotConfig, st *slotState, f *
 			}
 		}
 		f.token = tok.access
+		f.headers = derived
 	} else {
-		st.accessToken, st.refreshAt = "", time.Time{}
+		st.accessToken, st.derivedHeaders, st.refreshAt = "", nil, time.Time{}
 		st.failUntil = now.Add(backoff)
 		f.err = err
 	}
@@ -122,9 +141,10 @@ func (r *Registry) runRefresh(backend string, sc *SlotConfig, st *slotState, f *
 }
 
 type tokenResult struct {
-	access   string
-	refresh  string
-	lifetime time.Duration
+	access           string
+	refresh          string
+	lifetime         time.Duration
+	explicitLifetime bool
 }
 
 // String implements fmt.Stringer, redacting both tokens.
@@ -224,6 +244,7 @@ func (r *Registry) fetchToken(ctx context.Context, oc *oauthConfig, refresh stri
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "exon")
 	if basic {
 		// RFC 6749 §2.3.1: form-urlencode both parts before Basic encoding.
 		req.SetBasicAuth(url.QueryEscape(oc.clientID), url.QueryEscape(oc.clientSecret))
@@ -266,35 +287,48 @@ func (r *Registry) fetchToken(ctx context.Context, oc *oauthConfig, refresh stri
 	if !ValidHeaderValue(tr.AccessToken) || !ValidHeaderValue(tr.RefreshToken) {
 		return nil, errors.New("token response contains control characters")
 	}
-	return &tokenResult{access: tr.AccessToken, refresh: tr.RefreshToken, lifetime: parseExpiresIn(tr.ExpiresIn)}, nil
+	lifetime, explicit := parseExpiresInExplicit(tr.ExpiresIn)
+	if !explicit {
+		lifetime = defaultTokenLifetime
+	}
+	return &tokenResult{access: tr.AccessToken, refresh: tr.RefreshToken, lifetime: lifetime, explicitLifetime: explicit}, nil
 }
 
 // parseExpiresIn accepts a JSON number or numeric string; absent, invalid
 // or non-positive values fall back to a 10 minute lifetime.
 func parseExpiresIn(raw json.RawMessage) time.Duration {
+	if d, ok := parseExpiresInExplicit(raw); ok {
+		return d
+	}
+	return defaultTokenLifetime
+}
+
+// parseExpiresInExplicit parses a positive expires_in JSON value, reporting
+// whether the response explicitly supplied a valid lifetime.
+func parseExpiresInExplicit(raw json.RawMessage) (time.Duration, bool) {
 	s := strings.TrimSpace(string(raw))
 	if s == "" || s == "null" {
-		return defaultTokenLifetime
+		return 0, false
 	}
 	if strings.HasPrefix(s, `"`) {
 		var str string
 		if json.Unmarshal(raw, &str) != nil {
-			return defaultTokenLifetime
+			return 0, false
 		}
 		s = strings.TrimSpace(str)
 	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || !(f > 0) {
-		return defaultTokenLifetime
+		return 0, false
 	}
 	if f > maxTokenLifetime.Seconds() {
-		return maxTokenLifetime
+		return maxTokenLifetime, true
 	}
 	d := time.Duration(f * float64(time.Second))
 	if d <= 0 { // sub-nanosecond: would refresh on every request
-		return defaultTokenLifetime
+		return 0, false
 	}
-	return d
+	return d, true
 }
 
 // errClass returns a coarse, secret-free error description (a *url.Error

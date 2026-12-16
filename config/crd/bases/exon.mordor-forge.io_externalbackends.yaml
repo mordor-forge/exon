@@ -218,6 +218,66 @@ spec:
                                 > 0
                           maxItems: 8
                           type: array
+                        jwtHeaders:
+                          description: |-
+                            JWTHeaders extracts string claims from the slot's JWT access token
+                            and injects them as upstream headers (values are never logged or
+                            exported).
+                          items:
+                            description: |-
+                              JWTHeaderExtraction extracts a string claim from the slot's acquired JWT
+                              access token and injects it as an upstream HTTP header. Values are treated
+                              as sensitive and are never logged, echoed, or exported.
+                            properties:
+                              claimPath:
+                                description: |-
+                                  ClaimPath locates the claim inside the decoded JWT payload JSON
+                                  object (e.g. ["https://api.openai.com/auth", "chatgpt_account_id"]).
+                                items:
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                                maxItems: 8
+                                minItems: 1
+                                type: array
+                              fallbackClaimPaths:
+                                description: |-
+                                  FallbackClaimPaths are tried in order when ClaimPath is missing or
+                                  empty.
+                                items:
+                                  items:
+                                    type: string
+                                  type: array
+                                maxItems: 4
+                                type: array
+                              header:
+                                description: |-
+                                  Header is the upstream HTTP header name (valid RFC 9110 field name,
+                                  non-reserved, not equal to the slot's primary credential header).
+                                maxLength: 128
+                                minLength: 1
+                                type: string
+                              prefix:
+                                description: Prefix is optionally prepended to the
+                                  extracted claim value.
+                                maxLength: 64
+                                type: string
+                              required:
+                                description: |-
+                                  Required causes token loading or refresh to fail when no configured
+                                  claim path yields a valid non-empty value.
+                                type: boolean
+                            required:
+                            - claimPath
+                            - header
+                            type: object
+                            x-kubernetes-validations:
+                            - message: each fallbackClaimPaths entry must have 1..8
+                                segments
+                              rule: '!has(self.fallbackClaimPaths) || self.fallbackClaimPaths.all(p,
+                                size(p) >= 1 && size(p) <= 8)'
+                          maxItems: 8
+                          type: array
                         name:
                           description: |-
                             Name is the stable, bounded-cardinality identifier for metrics and
@@ -452,19 +512,19 @@ spec:
                             tokenURL:
                               description: |-
                                 TokenURL is the RFC 6749 token endpoint (absolute http(s), no
-                                userinfo/fragment).
+                                userinfo/fragment). May be omitted when the slot preset supplies a
+                                default (e.g. OpenAICodex).
                               maxLength: 2048
                               pattern: ^https?://\S+$
                               type: string
                           required:
                           - refreshTokenSecretKeyRef
-                          - tokenURL
                           type: object
                           x-kubernetes-validations:
                           - message: exactly one of clientID or clientIDSecretKeyRef
-                              is required
-                            rule: (has(self.clientID) && size(self.clientID) > 0)
-                              != has(self.clientIDSecretKeyRef)
+                              may be set
+                            rule: '!((has(self.clientID) && size(self.clientID) >
+                              0) && has(self.clientIDSecretKeyRef))'
                           - message: clientIDSecretKeyRef requires name and key
                             rule: '!has(self.clientIDSecretKeyRef) || (has(self.clientIDSecretKeyRef.name)
                               && size(self.clientIDSecretKeyRef.name) > 0 && has(self.clientIDSecretKeyRef.key)
@@ -484,6 +544,15 @@ spec:
                               clientSecretRef
                             rule: '!has(self.authStyle) || self.authStyle == ''PublicClient''
                               || has(self.clientSecretRef)'
+                        preset:
+                          description: |-
+                            Preset applies built-in defaults for a known upstream provider (e.g.
+                            OpenAICodex defaults tokenURL, clientID, PublicClient authStyle, 2m
+                            refreshSkew, JWT claim header extractors, default headers, and
+                            usageURL).
+                          enum:
+                          - OpenAICodex
+                          type: string
                         secretToken:
                           description: |-
                             SecretToken reads an access token that an external syncer keeps
@@ -603,6 +672,13 @@ spec:
                           - OAuth2ClientCredentials
                           - SecretToken
                           type: string
+                        usageURL:
+                          description: |-
+                            UsageURL is an optional standalone subscription quota endpoint (e.g.
+                            https://chatgpt.com/backend-api/wham/usage).
+                          maxLength: 2048
+                          pattern: ^https?://\S+$
+                          type: string
                       required:
                       - name
                       - type
@@ -620,6 +696,20 @@ spec:
                           !has(self.secretToken)) || (self.type == 'SecretToken' &&
                           has(self.secretToken) && !has(self.staticHeader) && !has(self.oauth2Refresh)
                           && !has(self.oauth2ClientCredentials))
+                      - message: preset OpenAICodex is only valid for OAuth2Refresh
+                          or SecretToken slots
+                        rule: '!has(self.preset) || self.preset != ''OpenAICodex''
+                          || self.type == ''OAuth2Refresh'' || self.type == ''SecretToken'''
+                      - message: oauth2Refresh.tokenURL is required unless preset
+                          supplies a default
+                        rule: '!has(self.oauth2Refresh) || (has(self.oauth2Refresh.tokenURL)
+                          && size(self.oauth2Refresh.tokenURL) > 0) || (has(self.preset)
+                          && self.preset == ''OpenAICodex'')'
+                      - message: exactly one of clientID or clientIDSecretKeyRef is
+                          required unless preset supplies a default
+                        rule: '!has(self.oauth2Refresh) || (has(self.oauth2Refresh.clientID)
+                          && size(self.oauth2Refresh.clientID) > 0) || has(self.oauth2Refresh.clientIDSecretKeyRef)
+                          || (has(self.preset) && self.preset == ''OpenAICodex'')'
                     maxItems: 32
                     minItems: 1
                     type: array

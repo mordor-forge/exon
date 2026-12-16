@@ -210,7 +210,7 @@ func TestEmbeddingsToGeminiRequest(t *testing.T) {
 }
 
 func TestBuildRequestErrors(t *testing.T) {
-	for _, p := range []Protocol{OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, OpenAIEmbeddingsToGemini} {
+	for _, p := range []Protocol{OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, OpenAIEmbeddingsToGemini, OpenAIChatToOpenAIResponses} {
 		for _, body := range []string{``, `[]`, `{`, `"x"`, `{"a":1}{}`} {
 			_, err := BuildRequest(mustTarget(p), []byte(body), "m", "")
 			var re *RequestError

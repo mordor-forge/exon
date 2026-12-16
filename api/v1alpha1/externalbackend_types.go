@@ -124,6 +124,9 @@ type CredentialPoolSpec struct {
 // CredentialSlotSpec defines one named credential entry in a pool.
 //
 // +kubebuilder:validation:XValidation:rule="(self.type == 'StaticHeader' && has(self.staticHeader) && !has(self.oauth2Refresh) && !has(self.oauth2ClientCredentials) && !has(self.secretToken)) || (self.type == 'OAuth2Refresh' && has(self.oauth2Refresh) && !has(self.staticHeader) && !has(self.oauth2ClientCredentials) && !has(self.secretToken)) || (self.type == 'OAuth2ClientCredentials' && has(self.oauth2ClientCredentials) && !has(self.staticHeader) && !has(self.oauth2Refresh) && !has(self.secretToken)) || (self.type == 'SecretToken' && has(self.secretToken) && !has(self.staticHeader) && !has(self.oauth2Refresh) && !has(self.oauth2ClientCredentials))",message="credential slot must set exactly the block matching its type"
+// +kubebuilder:validation:XValidation:rule="!has(self.preset) || self.preset != 'OpenAICodex' || self.type == 'OAuth2Refresh' || self.type == 'SecretToken'",message="preset OpenAICodex is only valid for OAuth2Refresh or SecretToken slots"
+// +kubebuilder:validation:XValidation:rule="!has(self.oauth2Refresh) || (has(self.oauth2Refresh.tokenURL) && size(self.oauth2Refresh.tokenURL) > 0) || (has(self.preset) && self.preset == 'OpenAICodex')",message="oauth2Refresh.tokenURL is required unless preset supplies a default"
+// +kubebuilder:validation:XValidation:rule="!has(self.oauth2Refresh) || (has(self.oauth2Refresh.clientID) && size(self.oauth2Refresh.clientID) > 0) || has(self.oauth2Refresh.clientIDSecretKeyRef) || (has(self.preset) && self.preset == 'OpenAICodex')",message="exactly one of clientID or clientIDSecretKeyRef is required unless preset supplies a default"
 type CredentialSlotSpec struct {
 	// Name is the stable, bounded-cardinality identifier for metrics and
 	// headers.
@@ -138,6 +141,13 @@ type CredentialSlotSpec struct {
 	// +kubebuilder:validation:Enum=Subscription;BYOK;Local;Service
 	// +optional
 	Tier string `json:"tier,omitempty"`
+	// Preset applies built-in defaults for a known upstream provider (e.g.
+	// OpenAICodex defaults tokenURL, clientID, PublicClient authStyle, 2m
+	// refreshSkew, JWT claim header extractors, default headers, and
+	// usageURL).
+	// +kubebuilder:validation:Enum=OpenAICodex
+	// +optional
+	Preset string `json:"preset,omitempty"`
 	// Tenants restricts this slot to matching canonical tenants (from
 	// AuthPolicy). Empty means a shared default slot available to any
 	// tenant.
@@ -166,6 +176,18 @@ type CredentialSlotSpec struct {
 	// +kubebuilder:validation:MaxItems=8
 	// +optional
 	ExtraSecretHeaders []AuthHeader `json:"extraSecretHeaders,omitempty"`
+	// JWTHeaders extracts string claims from the slot's JWT access token
+	// and injects them as upstream headers (values are never logged or
+	// exported).
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	JWTHeaders []JWTHeaderExtraction `json:"jwtHeaders,omitempty"`
+	// UsageURL is an optional standalone subscription quota endpoint (e.g.
+	// https://chatgpt.com/backend-api/wham/usage).
+	// +kubebuilder:validation:Pattern=`^https?://\S+$`
+	// +kubebuilder:validation:MaxLength=2048
+	// +optional
+	UsageURL string `json:"usageURL,omitempty"`
 	// StaticHeader injects a Secret-backed API key (type StaticHeader).
 	// +optional
 	StaticHeader *AuthHeader `json:"staticHeader,omitempty"`
@@ -183,6 +205,39 @@ type CredentialSlotSpec struct {
 	SecretToken *SecretTokenSpec `json:"secretToken,omitempty"`
 }
 
+// JWTHeaderExtraction extracts a string claim from the slot's acquired JWT
+// access token and injects it as an upstream HTTP header. Values are treated
+// as sensitive and are never logged, echoed, or exported.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.fallbackClaimPaths) || self.fallbackClaimPaths.all(p, size(p) >= 1 && size(p) <= 8)",message="each fallbackClaimPaths entry must have 1..8 segments"
+type JWTHeaderExtraction struct {
+	// Header is the upstream HTTP header name (valid RFC 9110 field name,
+	// non-reserved, not equal to the slot's primary credential header).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Header string `json:"header"`
+	// Prefix is optionally prepended to the extracted claim value.
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	Prefix string `json:"prefix,omitempty"`
+	// ClaimPath locates the claim inside the decoded JWT payload JSON
+	// object (e.g. ["https://api.openai.com/auth", "chatgpt_account_id"]).
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	ClaimPath []string `json:"claimPath"`
+	// FallbackClaimPaths are tried in order when ClaimPath is missing or
+	// empty.
+	// +kubebuilder:validation:MaxItems=4
+	// +optional
+	FallbackClaimPaths [][]string `json:"fallbackClaimPaths,omitempty"`
+	// Required causes token loading or refresh to fail when no configured
+	// claim path yields a valid non-empty value.
+	// +optional
+	Required bool `json:"required,omitempty"`
+}
+
 // StaticHeaderValue is a non-secret header.
 type StaticHeaderValue struct {
 	// +kubebuilder:validation:MinLength=1
@@ -195,7 +250,7 @@ type StaticHeaderValue struct {
 // OAuth2RefreshSpec configures an RFC 6749 refresh_token grant. exon keeps
 // acquired (and rotated) tokens in memory only and never writes Secrets.
 //
-// +kubebuilder:validation:XValidation:rule="(has(self.clientID) && size(self.clientID) > 0) != has(self.clientIDSecretKeyRef)",message="exactly one of clientID or clientIDSecretKeyRef is required"
+// +kubebuilder:validation:XValidation:rule="!((has(self.clientID) && size(self.clientID) > 0) && has(self.clientIDSecretKeyRef))",message="exactly one of clientID or clientIDSecretKeyRef may be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.clientIDSecretKeyRef) || (has(self.clientIDSecretKeyRef.name) && size(self.clientIDSecretKeyRef.name) > 0 && has(self.clientIDSecretKeyRef.key) && size(self.clientIDSecretKeyRef.key) > 0)",message="clientIDSecretKeyRef requires name and key"
 // +kubebuilder:validation:XValidation:rule="!has(self.clientSecretRef) || (has(self.clientSecretRef.name) && size(self.clientSecretRef.name) > 0 && has(self.clientSecretRef.key) && size(self.clientSecretRef.key) > 0)",message="clientSecretRef requires name and key"
 // +kubebuilder:validation:XValidation:rule="has(self.refreshTokenSecretKeyRef.name) && size(self.refreshTokenSecretKeyRef.name) > 0 && has(self.refreshTokenSecretKeyRef.key) && size(self.refreshTokenSecretKeyRef.key) > 0",message="refreshTokenSecretKeyRef requires name and key"
@@ -203,10 +258,12 @@ type StaticHeaderValue struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.authStyle) || self.authStyle == 'PublicClient' || has(self.clientSecretRef)",message="ClientSecretBasic and ClientSecretPost require clientSecretRef"
 type OAuth2RefreshSpec struct {
 	// TokenURL is the RFC 6749 token endpoint (absolute http(s), no
-	// userinfo/fragment).
+	// userinfo/fragment). May be omitted when the slot preset supplies a
+	// default (e.g. OpenAICodex).
 	// +kubebuilder:validation:Pattern=`^https?://\S+$`
 	// +kubebuilder:validation:MaxLength=2048
-	TokenURL string `json:"tokenURL"`
+	// +optional
+	TokenURL string `json:"tokenURL,omitempty"`
 	// ClientID literal (one of clientID / clientIDSecretKeyRef must be set).
 	// +kubebuilder:validation:MaxLength=256
 	// +optional

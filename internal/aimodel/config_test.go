@@ -102,8 +102,8 @@ func TestBuildDefaultsAndUnresolved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.ModelsEnabled || c.ModelsPath != "/v1/models" || c.MaxInspectBodyBytes != 1<<20 ||
-		c.MaxTargetFailovers != 2 || !c.EmitRoutingHeaders || c.PassThroughUnmatchedPaths {
+	if !c.ModelsEnabled || c.ModelsPath != "/v1/models" || c.QuotaEnabled || c.QuotaPath != "/v1/quota" ||
+		c.MaxInspectBodyBytes != 1<<20 || c.MaxTargetFailovers != 2 || !c.EmitRoutingHeaders || c.PassThroughUnmatchedPaths {
 		t.Errorf("defaults: %+v", c)
 	}
 	for _, s := range []int{429, 502, 503, 504} {
@@ -139,6 +139,7 @@ func TestBuildDefaultsAndUnresolved(t *testing.T) {
 func TestBuildErrors(t *testing.T) {
 	i64 := func(v int64) *int64 { return &v }
 	i32 := func(v int32) *int32 { return &v }
+	bptr := func(v bool) *bool { return &v }
 	base := func() PolicySpec {
 		return PolicySpec{Routes: []RouteSpec{{Name: "r", Match: MatchSpec{Model: "m"}, Targets: []TargetSpec{tgt("p", "b")}}}}
 	}
@@ -166,6 +167,17 @@ func TestBuildErrors(t *testing.T) {
 		"failover status":      func(s *PolicySpec) { s.FailoverOnStatus = []int32{200} },
 		"max tokens":           func(s *PolicySpec) { s.Routes[0].Targets[0].DefaultMaxTokens = i32(0) },
 		"models path":          func(s *PolicySpec) { s.ModelsEndpoint = &ModelsEndpointSpec{Path: "v1/models"} },
+		"quota path relative":  func(s *PolicySpec) { s.QuotaEndpoint = &QuotaEndpointSpec{Path: "v1/quota"} },
+		"quota path traversal": func(s *PolicySpec) { s.QuotaEndpoint = &QuotaEndpointSpec{Path: "/v1/../quota"} },
+		"quota path query":     func(s *PolicySpec) { s.QuotaEndpoint = &QuotaEndpointSpec{Path: "/v1/quota?a=1"} },
+		"quota path too long":  func(s *PolicySpec) { s.QuotaEndpoint = &QuotaEndpointSpec{Path: "/" + strings.Repeat("a", 256)} },
+		"models quota collide": func(s *PolicySpec) {
+			s.QuotaEndpoint = &QuotaEndpointSpec{Enabled: bptr(true), Path: DefaultModelsPath}
+		},
+		"custom path collide": func(s *PolicySpec) {
+			s.ModelsEndpoint = &ModelsEndpointSpec{Enabled: bptr(true), Path: "/v1/shared"}
+			s.QuotaEndpoint = &QuotaEndpointSpec{Enabled: bptr(true), Path: "/v1/shared"}
+		},
 		"bad paths":            func(s *PolicySpec) { s.Routes[0].Match.Paths = []string{"x"} },
 		"empty tenant":         func(s *PolicySpec) { s.Routes[0].Match.Tenants = []string{""} },
 		"empty advertised id":  func(s *PolicySpec) { s.Routes[0].AdvertisedModels = []AdvertisedModelSpec{{ID: ""}} },
@@ -186,6 +198,8 @@ func TestBuildErrors(t *testing.T) {
 	ok.Routes[0].Targets[0].PathOverride = "/v1beta/models/{model}:generateContent"
 	ok.Routes[0].Targets[0].HostOverride = "generativelanguage.example.internal:443"
 	ok.FailoverOnStatus = []int32{429, 429, 503}
+	on := true
+	ok.QuotaEndpoint = &QuotaEndpointSpec{Enabled: &on, Path: "/internal/quota"}
 	c, err := ok.Build("x", resolver)
 	if err != nil {
 		t.Fatal(err)
@@ -193,8 +207,35 @@ func TestBuildErrors(t *testing.T) {
 	if len(c.FailoverOnStatus) != 2 {
 		t.Errorf("dedupe: %v", c.FailoverOnStatus)
 	}
+	if !c.QuotaEnabled || c.QuotaPath != "/internal/quota" {
+		t.Errorf("quota endpoint: enabled=%v path=%q", c.QuotaEnabled, c.QuotaPath)
+	}
+	// QuotaEndpoint with path omitted keeps DefaultQuotaPath.
+	ok2 := base()
+	ok2.QuotaEndpoint = &QuotaEndpointSpec{Enabled: &on}
+	ok2.Routes[0].Targets[0].Protocol = "OpenAIChatToOpenAIResponses"
+	c2, err := ok2.Build("x", resolver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c2.QuotaEnabled || c2.QuotaPath != DefaultQuotaPath || c2.Routes[0].Targets[0].Protocol != OpenAIChatToOpenAIResponses {
+		t.Errorf("quota defaults / protocol: %+v", c2)
+	}
+	// Identical path is allowed when modelsEndpoint is disabled.
+	ok3 := base()
+	ok3.ModelsEndpoint = &ModelsEndpointSpec{Enabled: bptr(false), Path: "/v1/shared"}
+	ok3.QuotaEndpoint = &QuotaEndpointSpec{Enabled: bptr(true), Path: "/v1/shared"}
+	if _, err := ok3.Build("x", resolver); err != nil {
+		t.Errorf("same path with models disabled should succeed: %v", err)
+	}
+	// Identical path is allowed when quotaEndpoint is disabled (default).
+	ok4 := base()
+	ok4.QuotaEndpoint = &QuotaEndpointSpec{Path: DefaultModelsPath}
+	if _, err := ok4.Build("x", resolver); err != nil {
+		t.Errorf("same path with quota disabled should succeed: %v", err)
+	}
 	fc := FailClosedConfig("x", "")
-	if fc.FailClosed == "" || fc.Name != "x" {
+	if fc.FailClosed == "" || fc.Name != "x" || fc.QuotaEnabled || fc.QuotaPath != DefaultQuotaPath {
 		t.Errorf("fail closed: %+v", fc)
 	}
 }

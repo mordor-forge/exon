@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	"github.com/mordor-forge/exon/api/v1alpha1"
+	"github.com/mordor-forge/exon/internal/aimodel"
 	"github.com/mordor-forge/exon/internal/credpool"
 	"github.com/mordor-forge/exon/internal/router"
 )
@@ -299,4 +302,105 @@ func TestReconcileModelTargetGuards(t *testing.T) {
 		t.Fatalf("target guards: %d guarded, %d open", guarded, open)
 	}
 	requireCond(t, "gpu-guard", h.guardConds("ai", "gpu-guard"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+}
+
+// Reconciling ExternalBackend with preset: OpenAICodex + jwtHeaders + usageURL
+// and ModelRouterPolicy with protocol: OpenAIChatToOpenAIResponses + quotaEndpoint.
+func TestReconcileCodexPresetAndQuotaEndpoint(t *testing.T) {
+	jwtPayload, _ := json.Marshal(map[string]any{
+		"exp": time.Now().Add(time.Hour).Unix(),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id":     "acct-k8s-test",
+			"chatgpt_data_residency": "eu",
+		},
+		"custom": map[string]any{"org": "org-1"},
+	})
+	tokStr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." +
+		base64.RawURLEncoding.EncodeToString(jwtPayload) + ".sig"
+
+	refreshSec := &corev1.Secret{ObjectMeta: meta0("ai", "codex-oauth", t0), Data: map[string][]byte{"refresh_token": []byte("rt-k8s")}}
+	tokenSec := &corev1.Secret{ObjectMeta: meta0("ai", "codex-access", t0), Data: map[string][]byte{"access_token": []byte(tokStr)}}
+	eb := &v1alpha1.ExternalBackend{
+		ObjectMeta: meta0("ai", "openai-codex", t0),
+		Spec: v1alpha1.ExternalBackendSpec{
+			Endpoints: []v1alpha1.ExternalEndpoint{{URL: "https://chatgpt.com"}},
+			CredentialPool: &v1alpha1.CredentialPoolSpec{
+				Slots: []v1alpha1.CredentialSlotSpec{
+					{
+						Name: "codex-secret", Type: "SecretToken", Tier: "Subscription", Preset: "OpenAICodex",
+						JWTHeaders: []v1alpha1.JWTHeaderExtraction{{
+							Header: "X-Custom-Org", ClaimPath: []string{"custom", "org"},
+						}},
+						UsageURL: "https://chatgpt.com/backend-api/wham/usage",
+						SecretToken: &v1alpha1.SecretTokenSpec{
+							AccessTokenSecretKeyRef: &v1alpha1.SecretKeySelector{Name: "codex-access", Key: "access_token"},
+						},
+					},
+					{
+						Name: "codex-oauth", Type: "OAuth2Refresh", Tier: "Subscription", Preset: "OpenAICodex",
+						OAuth2Refresh: &v1alpha1.OAuth2RefreshSpec{
+							RefreshTokenSecretKeyRef: v1alpha1.SecretKeySelector{Name: "codex-oauth", Key: "refresh_token"},
+						},
+					},
+				},
+			},
+		},
+	}
+	mrp := &v1alpha1.ModelRouterPolicy{
+		ObjectMeta: meta0("ai", "codex-router", t0),
+		Spec: v1alpha1.ModelRouterPolicySpec{
+			TargetRefs:    []v1alpha1.ModelRouterTargetReference{modelTarget("llm", "chat")},
+			QuotaEndpoint: &v1alpha1.QuotaEndpointSpec{Enabled: ptrTo(true), Path: "/v1/quota"},
+			Routes: []v1alpha1.ModelRouteRuleSpec{{
+				Name:  "openai-codex-chat",
+				Match: v1alpha1.ModelMatchSpec{Model: "openai-codex/*", Paths: []string{"/v1/chat/completions"}},
+				Targets: []v1alpha1.ModelTargetSpec{{
+					Provider:     "openai-codex",
+					BackendRef:   extModelRef("", "openai-codex"),
+					Protocol:     "OpenAIChatToOpenAIResponses",
+					RewriteModel: "$1",
+					PathOverride: "/backend-api/codex/responses",
+					HostOverride: "chatgpt.com",
+				}},
+			}},
+		},
+	}
+	route := httpRoute("ai", "llm", "llm.example.internal", t0, ruleSpec{name: "chat", backend: extRef("openai-codex")})
+	h := newHarness(t, gatewayClass(), gateway(), route, eb, refreshSec, tokenSec, mrp)
+	h.reconcile()
+
+	var gotEB v1alpha1.ExternalBackend
+	h.get(&gotEB, "ai", "openai-codex")
+	requireCond(t, "openai-codex", gotEB.Status.Conditions, condAccepted, metav1.ConditionTrue, reasonAccepted)
+	requireCond(t, "openai-codex", gotEB.Status.Conditions, condResolvedRefs, metav1.ConditionTrue, reasonResolvedRefs)
+	requireCond(t, "codex-router", h.modelConds("ai", "codex-router"), condAccepted, metav1.ConditionTrue, reasonAccepted)
+	requireCond(t, "codex-router", h.modelConds("ai", "codex-router"), condProgrammed, metav1.ConditionTrue, reasonProgrammed)
+
+	mr := h.rule("ai/llm/chat").ModelRouter
+	if mr == nil || !mr.Config.QuotaEnabled || mr.Config.QuotaPath != "/v1/quota" {
+		t.Fatalf("quotaEndpoint not compiled: %+v", mr)
+	}
+	if got := mr.Config.Routes[0].Targets[0].Protocol; got != aimodel.OpenAIChatToOpenAIResponses {
+		t.Fatalf("protocol = %v, want OpenAIChatToOpenAIResponses", got)
+	}
+
+	pool := h.table.Load().CredentialPool("extb/ai/openai-codex")
+	if pool == nil || pool.Config().Usable() != 2 {
+		t.Fatalf("codex pool not usable: %v", pool)
+	}
+	lease, err := pool.Acquire(context.Background(), "", 0)
+	if err != nil {
+		t.Fatalf("acquire codex-secret: %v", err)
+	}
+	hdrs := map[string]string{}
+	for _, hd := range lease.Headers {
+		hdrs[hd.Name] = hd.Value
+	}
+	if hdrs["ChatGPT-Account-ID"] != "acct-k8s-test" ||
+		hdrs["x-openai-internal-codex-residency"] != "eu" ||
+		hdrs["X-Custom-Org"] != "org-1" ||
+		hdrs["originator"] != "exon" ||
+		hdrs["User-Agent"] != "exon" {
+		t.Fatalf("unexpected codex derived/preset headers: %v", hdrs)
+	}
 }

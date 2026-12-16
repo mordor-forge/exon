@@ -1,6 +1,7 @@
 package credpool
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -102,7 +103,7 @@ func (p *Pool) refreshTokenFile(sc *SlotConfig, st *slotState, path string, now 
 	var hdrs []Header
 	perr := errors.New("token file exceeds 64 KiB")
 	if fi.Size() <= MaxTokenFileBytes {
-		tok, exp, hdrs, perr = readTokenFile(f, sc.token.header)
+		tok, exp, hdrs, perr = readTokenFile(f, sc.token.header, sc.Preset, sc.jwtHeaders)
 	}
 	if perr == nil {
 		fc.loaded, fc.token, fc.expiresAt, fc.headers = true, tok, exp, hdrs
@@ -121,10 +122,52 @@ var reservedFileHeaders = map[string]struct{}{
 	"host": {}, "content-length": {}, "content-encoding": {}, "content-type": {},
 }
 
-// readTokenFile parses {"access_token":"...","expires_at":"RFC3339|epoch",
-// "headers":{...}}. tokenHeader (the slot's credential header) and the
-// reserved headers cannot be set by the file. Errors are secret-free.
-func readTokenFile(f io.Reader, tokenHeader string) (string, time.Time, []Header, error) {
+type tokenFileBlock struct {
+	AccessToken string            `json:"access_token"`
+	ExpiresAt   json.RawMessage   `json:"expires_at"`
+	AccountID   string            `json:"account_id"`
+	Headers     map[string]string `json:"headers"`
+}
+
+type hermesProviderBlock struct {
+	Tokens    *tokenFileBlock `json:"tokens"`
+	ExpiresAt json.RawMessage `json:"expires_at"`
+}
+
+func firstNonEmptyRaw(raws ...json.RawMessage) json.RawMessage {
+	for _, r := range raws {
+		s := strings.TrimSpace(string(r))
+		if s != "" && s != "null" {
+			return r
+		}
+	}
+	return nil
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func hasHeaderFold(hdrs []Header, name string) bool {
+	for _, h := range hdrs {
+		if strings.EqualFold(h.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// readTokenFile parses flat {"access_token":"...","expires_at":"RFC3339|epoch",
+// "headers":{...}} as well as read-only Codex CLI ({"tokens":{...}}) and
+// Hermes ({"providers":{"openai-codex":{"tokens":{...}}}}) auth JSON files.
+// tokenHeader (the slot's credential header) and the reserved headers cannot
+// be set by the file. Errors are secret-free.
+func readTokenFile(f io.Reader, tokenHeader, preset string, jwtHeaders []JWTHeaderExtraction) (string, time.Time, []Header, error) {
 	b, err := io.ReadAll(io.LimitReader(f, MaxTokenFileBytes+1))
 	if err != nil {
 		return "", time.Time{}, nil, errors.New("token file unreadable")
@@ -132,15 +175,58 @@ func readTokenFile(f io.Reader, tokenHeader string) (string, time.Time, []Header
 	if len(b) > MaxTokenFileBytes {
 		return "", time.Time{}, nil, errors.New("token file exceeds 64 KiB")
 	}
-	var doc struct {
-		AccessToken string            `json:"access_token"`
-		ExpiresAt   json.RawMessage   `json:"expires_at"`
-		Headers     map[string]string `json:"headers"`
-	}
-	if err := json.Unmarshal(b, &doc); err != nil {
+	b = bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return "", time.Time{}, nil, errors.New("token file is not a valid JSON object")
 	}
-	tok := strings.TrimRight(doc.AccessToken, "\r\n")
+	var doc struct {
+		AccessToken string                          `json:"access_token"`
+		ExpiresAt   json.RawMessage                 `json:"expires_at"`
+		AccountID   string                          `json:"account_id"`
+		Headers     map[string]string               `json:"headers"`
+		Tokens      *tokenFileBlock                 `json:"tokens"`
+		Providers   map[string]*hermesProviderBlock `json:"providers"`
+	}
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return "", time.Time{}, nil, errors.New("token file is not a valid JSON object")
+	}
+
+	var accessToken, accountID string
+	var expiresAtRaw json.RawMessage
+	var rawHeaders map[string]string
+
+	switch {
+	case doc.AccessToken != "":
+		accessToken = doc.AccessToken
+		expiresAtRaw = doc.ExpiresAt
+		accountID = doc.AccountID
+		rawHeaders = doc.Headers
+	case doc.Tokens != nil:
+		accessToken = doc.Tokens.AccessToken
+		expiresAtRaw = firstNonEmptyRaw(doc.Tokens.ExpiresAt, doc.ExpiresAt)
+		accountID = firstNonEmptyStr(doc.Tokens.AccountID, doc.AccountID)
+		rawHeaders = doc.Tokens.Headers
+		if rawHeaders == nil {
+			rawHeaders = doc.Headers
+		}
+	case doc.Providers != nil:
+		prov := doc.Providers["openai-codex"]
+		if prov == nil || prov.Tokens == nil {
+			prov = doc.Providers["openai_codex"]
+		}
+		if prov != nil && prov.Tokens != nil {
+			accessToken = prov.Tokens.AccessToken
+			expiresAtRaw = firstNonEmptyRaw(prov.Tokens.ExpiresAt, prov.ExpiresAt, doc.ExpiresAt)
+			accountID = firstNonEmptyStr(prov.Tokens.AccountID, doc.AccountID)
+			rawHeaders = prov.Tokens.Headers
+			if rawHeaders == nil {
+				rawHeaders = doc.Headers
+			}
+		}
+	}
+
+	tok := strings.TrimRight(accessToken, "\r\n")
 	if tok == "" {
 		return "", time.Time{}, nil, errors.New("token file has no access_token")
 	}
@@ -148,10 +234,10 @@ func readTokenFile(f io.Reader, tokenHeader string) (string, time.Time, []Header
 		return "", time.Time{}, nil, errors.New("token file access_token contains control characters")
 	}
 	var exp time.Time
-	if raw := strings.TrimSpace(string(doc.ExpiresAt)); raw != "" && raw != "null" {
+	if raw := strings.TrimSpace(string(expiresAtRaw)); raw != "" && raw != "null" {
 		s := raw
 		if strings.HasPrefix(raw, `"`) {
-			if json.Unmarshal(doc.ExpiresAt, &s) != nil {
+			if json.Unmarshal(expiresAtRaw, &s) != nil {
 				return "", time.Time{}, nil, errors.New("token file expires_at is invalid")
 			}
 		}
@@ -161,11 +247,11 @@ func readTokenFile(f io.Reader, tokenHeader string) (string, time.Time, []Header
 		}
 		exp = t
 	}
-	if len(doc.Headers) > maxTokenFileHeader {
+	if len(rawHeaders) > maxTokenFileHeader {
 		return "", time.Time{}, nil, errors.New("token file has too many headers")
 	}
-	names := make([]string, 0, len(doc.Headers))
-	for n, v := range doc.Headers {
+	names := make([]string, 0, len(rawHeaders))
+	for n, v := range rawHeaders {
 		if !ValidHeaderName(n) || !ValidHeaderValue(v) || len(v) > maxHeaderValueLen {
 			return "", time.Time{}, nil, errors.New("token file headers contain an invalid name or value")
 		}
@@ -175,9 +261,34 @@ func readTokenFile(f io.Reader, tokenHeader string) (string, time.Time, []Header
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	hdrs := make([]Header, 0, len(names))
+	fileHdrs := make([]Header, 0, len(names))
 	for _, n := range names {
-		hdrs = append(hdrs, Header{Name: n, Value: doc.Headers[n]})
+		fileHdrs = append(fileHdrs, Header{Name: n, Value: rawHeaders[n]})
 	}
+
+	derived, jwtExp, err := extractJWT(tok, jwtHeaders)
+	if err != nil {
+		return "", time.Time{}, nil, err
+	}
+	if exp.IsZero() && !jwtExp.IsZero() {
+		exp = jwtExp
+	}
+	accountID = strings.TrimSpace(accountID)
+	if preset == PresetOpenAICodex && accountID != "" &&
+		!hasHeaderFold(derived, codexAccountIDHeader) && !hasHeaderFold(fileHdrs, codexAccountIDHeader) {
+		if len(accountID) > maxHeaderValueLen || !ValidHeaderValue(accountID) {
+			return "", time.Time{}, nil, errors.New("token file account_id contains invalid characters")
+		}
+		if !strings.EqualFold(tokenHeader, codexAccountIDHeader) {
+			derived = append(derived, Header{Name: codexAccountIDHeader, Value: accountID})
+		}
+	}
+
+	if len(derived) == 0 {
+		return tok, exp, fileHdrs, nil
+	}
+	hdrs := make([]Header, 0, len(derived)+len(fileHdrs))
+	hdrs = append(hdrs, derived...)
+	hdrs = append(hdrs, fileHdrs...)
 	return tok, exp, hdrs, nil
 }

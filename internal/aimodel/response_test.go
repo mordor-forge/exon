@@ -149,7 +149,7 @@ func TestGeminiEmbeddingsResponse(t *testing.T) {
 }
 
 func TestTranslateResponseRejectsGarbage(t *testing.T) {
-	for _, p := range []Protocol{OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, OpenAIEmbeddingsToGemini, Passthrough} {
+	for _, p := range []Protocol{OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, OpenAIEmbeddingsToGemini, OpenAIChatToOpenAIResponses, Passthrough} {
 		for _, body := range []string{"", "[]", "{", "null", `"x"`} {
 			if _, _, err := TranslateResponse(p, []byte(body), info); err == nil {
 				t.Errorf("%v %q: expected error", p, body)
@@ -183,6 +183,14 @@ func TestTranslateError(t *testing.T) {
 	out = TranslateError(OpenAIChatToGemini, 400, []byte(`[{"error":{"code":400,"message":"bad arg","status":"INVALID_ARGUMENT"}}]`))
 	if jstr(t, out, "error.message") != "bad arg" {
 		t.Errorf("gemini array envelope: %s", out)
+	}
+	out = TranslateError(OpenAIChatToOpenAIResponses, 502, []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream failed"}}}`))
+	if jstr(t, out, "error.message") != "upstream failed" || jstr(t, out, "error.code") != "server_error" {
+		t.Errorf("responses failed envelope: %s", out)
+	}
+	out = TranslateError(OpenAIChatToOpenAIResponses, 401, []byte(`{"detail":"token expired"}`))
+	if jstr(t, out, "error.message") != "token expired" {
+		t.Errorf("codex detail envelope: %s", out)
 	}
 	long := `{"error":{"message":"` + strings.Repeat("a", 5000) + `"}}`
 	out = TranslateError(OpenAIChatToGemini, 500, []byte(long))

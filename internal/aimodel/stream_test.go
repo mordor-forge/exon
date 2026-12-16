@@ -291,6 +291,9 @@ func TestStreamIncrementalFlush(t *testing.T) {
 			`"Hi"`, "message_stop"},
 		{OpenAIChatToGemini, geminiStream[:strings.LastIndex(geminiStream, "data: ")], geminiStream[strings.LastIndex(geminiStream, "data: "):],
 			`"ans"`, "[DONE]"},
+		{OpenAIChatToOpenAIResponses, responsesStream[:strings.Index(responsesStream, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_f\",\"output_index\":1,\"delta\":\"lo\"")],
+			responsesStream[strings.Index(responsesStream, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_f\",\"output_index\":1,\"delta\":\"lo\""):],
+			`"Hel"`, "[DONE]"},
 		{Passthrough, deepseekStream[:200], deepseekStream[200:], deepseekStream[150:200], "[DONE]"},
 	}
 	for _, c := range cases {
@@ -338,7 +341,7 @@ func (f *failWriter) Write(p []byte) (int, error) {
 
 func TestStreamClientWriteError(t *testing.T) {
 	for p, s := range map[Protocol]string{OpenAIChatToAnthropic: anthropicStream, AnthropicToOpenAIChat: deepseekStream,
-		OpenAIChatToGemini: geminiStream, Passthrough: deepseekStream} {
+		OpenAIChatToGemini: geminiStream, OpenAIChatToOpenAIResponses: responsesStream, Passthrough: deepseekStream} {
 		_, err := NewStreamTranslator(p, info).Run(iotest.OneByteReader(strings.NewReader(s)), &failWriter{n: 1}, nil)
 		var se *StreamError
 		if !errors.As(err, &se) || se.Upstream {
@@ -363,7 +366,7 @@ func (r *errReader) Read(p []byte) (int, error) {
 
 func TestStreamUpstreamReadError(t *testing.T) {
 	boom := errors.New("reset by peer")
-	for _, p := range []Protocol{OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, Passthrough} {
+	for _, p := range []Protocol{OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, OpenAIChatToOpenAIResponses, Passthrough} {
 		_, err := NewStreamTranslator(p, info).Run(&errReader{data: "data: {}\n\n", err: boom}, io.Discard, nil)
 		var se *StreamError
 		if !errors.As(err, &se) || !se.Upstream || !errors.Is(err, boom) {
@@ -374,7 +377,7 @@ func TestStreamUpstreamReadError(t *testing.T) {
 
 func TestStreamOverlongLine(t *testing.T) {
 	huge := "data: {\"pad\":\"" + strings.Repeat("x", maxSSELine+10) + "\"}\n\n"
-	for _, p := range []Protocol{OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini} {
+	for _, p := range []Protocol{OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, OpenAIChatToOpenAIResponses} {
 		_, _, _, err := runStream(t, p, huge)
 		var se *StreamError
 		if !errors.As(err, &se) || !se.Upstream {

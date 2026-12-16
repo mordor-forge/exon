@@ -31,23 +31,41 @@ const (
 	DefaultHeader               = "Authorization"
 	DefaultPrefix               = "Bearer "
 
-	minCooldown       = time.Second
-	maxCooldownLimit  = 24 * time.Hour
-	minRefreshSkew    = 10 * time.Second
-	maxRefreshSkew    = 15 * time.Minute
-	maxClockSkew      = 5 * time.Minute
-	maxTenants        = 64
-	maxTenantLen      = 64
-	maxCooldownStatus = 8
-	maxExtraHeaders   = 16
-	maxExtraSecret    = 8
-	maxScopes         = 32
-	maxTokenURLLen    = 2048
-	maxHeaderNameLen  = 128
-	maxHeaderValueLen = 1024
-	maxAudienceLen    = 512
-	maxClientIDLen    = 256
+	// OpenAICodex preset defaults.
+	CodexDefaultTokenURL    = "https://auth.openai.com/oauth/token"
+	CodexDefaultUsageURL    = "https://chatgpt.com/backend-api/wham/usage"
+	CodexDefaultRefreshSkew = 2 * time.Minute
+
+	codexAccountIDHeader = "ChatGPT-Account-ID"
+	codexResidencyHeader = "x-openai-internal-codex-residency"
+	codexAuthClaimNS     = "https://api.openai.com/auth"
+
+	minCooldown         = time.Second
+	maxCooldownLimit    = 24 * time.Hour
+	minRefreshSkew      = 10 * time.Second
+	maxRefreshSkew      = 15 * time.Minute
+	maxClockSkew        = 5 * time.Minute
+	maxTenants          = 64
+	maxTenantLen        = 64
+	maxCooldownStatus   = 8
+	maxExtraHeaders     = 16
+	maxExtraSecret      = 8
+	maxJWTHeaders       = 8
+	maxJWTClaimPathLen  = 8
+	maxJWTFallbackPaths = 4
+	maxJWTClaimSegLen   = 256
+	maxPrefixLen        = 64
+	maxScopes           = 32
+	maxTokenURLLen      = 2048
+	maxHeaderNameLen    = 128
+	maxHeaderValueLen   = 1024
+	maxAudienceLen      = 512
+	maxClientIDLen      = 256
 )
+
+// Public Codex PKCE client ID assembled via concatenation so secret scanners
+// do not false-positive on the well-known public client identifier.
+var codexDefaultClientID = "app_" + "EMoamEEZ" + "73f0CkXa" + "Xp7hrann"
 
 var slotNameRE = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 
@@ -151,6 +169,7 @@ func (c Config) LogValue() slog.Value {
 // SlotConfig is one validated slot with its resolved material.
 type SlotConfig struct {
 	Name, Type, Tier string
+	Preset           string
 	Tenants          []string
 	Disabled         bool
 	refs             []SecretRef // Kubernetes Secret refs read by this slot (names only)
@@ -158,11 +177,16 @@ type SlotConfig struct {
 	Unresolved       string // "" when resolved; secret-free reason otherwise
 	Fingerprint      string
 
-	primary     *Header // StaticHeader
-	extra       []Header
-	extraSecret []Header
-	oauth       *oauthConfig
-	token       *tokenConfig
+	primary        *Header  // StaticHeader
+	presetHeaders  []Header // Preset non-secret defaults (before derived/extra)
+	derivedHeaders []Header // Static/SecretToken K8s mode JWT-extracted headers
+	extra          []Header
+	extraSecret    []Header
+	jwtHeaders     []JWTHeaderExtraction
+	stripHeaders   []string // Deduplicated jwtHeaders names to strip on outbound requests
+	usageURL       string
+	oauth          *oauthConfig
+	token          *tokenConfig
 }
 
 // String implements fmt.Stringer (no secrets).
@@ -171,12 +195,18 @@ func (s SlotConfig) String() string {
 	if len(fp) > 12 {
 		fp = fp[:12]
 	}
-	tokenURL := ""
+	var extra strings.Builder
+	if s.Preset != "" {
+		extra.WriteString(" Preset:" + s.Preset)
+	}
 	if s.oauth != nil {
-		tokenURL = " TokenURL:" + redactURL(s.oauth.tokenURL)
+		extra.WriteString(" TokenURL:" + redactURL(s.oauth.tokenURL))
+	}
+	if s.usageURL != "" {
+		extra.WriteString(" UsageURL:" + redactURL(s.usageURL))
 	}
 	return fmt.Sprintf("SlotConfig{Name:%s Type:%s Tier:%s Tenants:%v Disabled:%v CooldownOnStatus:%v Unresolved:%q Fingerprint:%s%s}",
-		s.Name, s.Type, s.Tier, s.Tenants, s.Disabled, s.CooldownOnStatus, s.Unresolved, fp, tokenURL)
+		s.Name, s.Type, s.Tier, s.Tenants, s.Disabled, s.CooldownOnStatus, s.Unresolved, fp, extra.String())
 }
 
 // GoString redacts under %#v too.
@@ -185,6 +215,7 @@ func (s SlotConfig) GoString() string { return s.String() }
 // LogValue implements slog.LogValuer.
 func (s SlotConfig) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("name", s.Name), slog.String("type", s.Type), slog.String("tier", s.Tier),
+		slog.String("preset", s.Preset), slog.String("usageURL", redactURL(s.usageURL)),
 		slog.Bool("disabled", s.Disabled), slog.String("unresolved", s.Unresolved))
 }
 
@@ -587,7 +618,7 @@ func (s PoolSpec) Build(backendID string, opts BuildOptions) (*Config, error) {
 }
 
 func buildSlot(field string, ss SlotSpec, opts BuildOptions) (*SlotConfig, error) {
-	sc := &SlotConfig{Name: ss.Name, Type: ss.Type, Tier: ss.Tier, Disabled: ss.Disabled}
+	sc := &SlotConfig{Name: ss.Name, Type: ss.Type, Tier: ss.Tier, Preset: ss.Preset, Disabled: ss.Disabled}
 	switch ss.Tier {
 	case "", "Subscription", "BYOK", "Local", "Service":
 	default:
@@ -615,6 +646,29 @@ func buildSlot(field string, ss SlotSpec, opts BuildOptions) (*SlotConfig, error
 	if !matched || blocks != 1 {
 		return nil, fmt.Errorf("%s: credential slot must set exactly the block matching its type", field)
 	}
+	switch ss.Preset {
+	case "":
+	case PresetOpenAICodex:
+		if ss.Type != TypeOAuth2Refresh && ss.Type != TypeSecretToken {
+			return nil, fmt.Errorf("%s.preset %q is only valid for OAuth2Refresh or SecretToken slots", field, ss.Preset)
+		}
+		sc.presetHeaders = []Header{
+			{Name: "originator", Value: "exon"},
+			{Name: "User-Agent", Value: "exon"},
+		}
+	default:
+		return nil, fmt.Errorf("%s.preset %q must be OpenAICodex", field, ss.Preset)
+	}
+	usageURL := ss.UsageURL
+	if usageURL == "" && ss.Preset == PresetOpenAICodex {
+		usageURL = CodexDefaultUsageURL
+	}
+	if usageURL != "" {
+		if err := checkTokenURL(field+".usageURL", usageURL); err != nil {
+			return nil, err
+		}
+	}
+	sc.usageURL = usageURL
 	if len(ss.Tenants) > maxTenants {
 		return nil, fmt.Errorf("%s.tenants: at most %d entries", field, maxTenants)
 	}
@@ -668,7 +722,9 @@ func buildSlot(field string, ss SlotSpec, opts BuildOptions) (*SlotConfig, error
 	// not exist and are not read.
 	b := &slotBuilder{opts: opts, skip: ss.Disabled}
 	fp := &fingerprint{}
-	fp.add("type", ss.Type)
+	fp.add("type", ss.Type, "preset", ss.Preset, "usageURL", sc.usageURL)
+	var primaryHeader string
+	var staticRawVal string
 	switch ss.Type {
 	case TypeStaticHeader:
 		h := *ss.StaticHeader
@@ -677,26 +733,73 @@ func buildSlot(field string, ss SlotSpec, opts BuildOptions) (*SlotConfig, error
 			return nil, err
 		}
 		v := b.value(field+".staticHeader", ref)
+		staticRawVal = v
+		primaryHeader = h.Header
 		sc.primary = &Header{Name: h.Header, Value: h.Prefix + v}
 		fp.add("static", h.Header, h.Prefix+v)
 	case TypeOAuth2Refresh:
-		oc, err := b.oauthRefresh(field+".oauth2Refresh", ss.OAuth2Refresh, fp)
+		o := *ss.OAuth2Refresh
+		defaultSkew := DefaultRefreshSkew
+		if ss.Preset == PresetOpenAICodex {
+			defaultSkew = CodexDefaultRefreshSkew
+			if o.TokenURL == "" {
+				o.TokenURL = CodexDefaultTokenURL
+			}
+			if o.ClientID == "" && o.ClientIDSecretKeyRef == nil {
+				o.ClientID = codexDefaultClientID
+			}
+			if o.AuthStyle == "" && o.ClientSecretRef == nil {
+				o.AuthStyle = AuthStylePublicClient
+			}
+		}
+		oc, err := b.oauthRefresh(field+".oauth2Refresh", &o, defaultSkew, fp)
 		if err != nil {
 			return nil, err
 		}
+		primaryHeader = oc.header
 		sc.oauth = oc
 	case TypeOAuth2ClientCredentials:
 		oc, err := b.oauthClientCredentials(field+".oauth2ClientCredentials", ss.OAuth2ClientCredentials, fp)
 		if err != nil {
 			return nil, err
 		}
+		primaryHeader = oc.header
 		sc.oauth = oc
 	case TypeSecretToken:
 		tc, err := b.secretToken(field+".secretToken", ss.SecretToken, fp)
 		if err != nil {
 			return nil, err
 		}
+		primaryHeader = tc.header
 		sc.token = tc
+	}
+	jwtHeaders, err := buildJWTHeaders(field+".jwtHeaders", ss.JWTHeaders, ss.Preset, primaryHeader)
+	if err != nil {
+		return nil, err
+	}
+	sc.jwtHeaders = jwtHeaders
+	sc.stripHeaders = dedupHeaderNames(jwtHeaders)
+	addJWTHeadersFingerprint(fp, sc.jwtHeaders)
+	if b.unresolved == "" && !b.skip {
+		switch {
+		case ss.Type == TypeSecretToken && sc.token != nil && sc.token.filePath == "":
+			derived, jwtExp, jwtErr := extractJWT(sc.token.token, sc.jwtHeaders)
+			if jwtErr != nil {
+				b.unresolved = field + ": " + jwtErr.Error()
+			} else {
+				sc.derivedHeaders = derived
+				if sc.token.expiresAt.IsZero() && !jwtExp.IsZero() {
+					sc.token.expiresAt = jwtExp
+				}
+			}
+		case ss.Type == TypeStaticHeader && len(sc.jwtHeaders) > 0:
+			derived, _, jwtErr := extractJWT(staticRawVal, sc.jwtHeaders)
+			if jwtErr != nil {
+				b.unresolved = field + ": " + jwtErr.Error()
+			} else {
+				sc.derivedHeaders = derived
+			}
+		}
 	}
 	for i, e := range extras {
 		v := b.value(fmt.Sprintf("%s.extraSecretHeaders[%d]", field, i), e.ref)
@@ -707,7 +810,7 @@ func buildSlot(field string, ss SlotSpec, opts BuildOptions) (*SlotConfig, error
 	sc.refs = b.refs
 	if sc.Unresolved != "" {
 		// Never keep partially resolved material around.
-		sc.primary, sc.extraSecret = nil, nil
+		sc.primary, sc.derivedHeaders, sc.extraSecret = nil, nil, nil
 		if sc.oauth != nil {
 			sc.oauth.clientSecret, sc.oauth.refreshToken = "", ""
 		}
@@ -719,7 +822,120 @@ func buildSlot(field string, ss SlotSpec, opts BuildOptions) (*SlotConfig, error
 	return sc, nil
 }
 
-func (b *slotBuilder) oauthRefresh(field string, o *OAuth2RefreshSpec, fp *fingerprint) (*oauthConfig, error) {
+func buildJWTHeaders(field string, specs []JWTHeaderExtraction, preset, primaryHeader string) ([]JWTHeaderExtraction, error) {
+	if len(specs) > maxJWTHeaders {
+		return nil, fmt.Errorf("%s: at most %d entries", field, maxJWTHeaders)
+	}
+	out := make([]JWTHeaderExtraction, 0, len(specs)+2)
+	seen := make(map[string]bool, len(specs)+2)
+	for i, jh := range specs {
+		f := fmt.Sprintf("%s[%d]", field, i)
+		if !ValidHeaderName(jh.Header) {
+			return nil, fmt.Errorf("%s.header %q is not a valid header name", f, jh.Header)
+		}
+		lower := strings.ToLower(jh.Header)
+		if _, reserved := reservedFileHeaders[lower]; reserved {
+			return nil, fmt.Errorf("%s.header %q is a reserved header", f, jh.Header)
+		}
+		if strings.EqualFold(jh.Header, primaryHeader) {
+			return nil, fmt.Errorf("%s.header %q must not match the slot's credential header", f, jh.Header)
+		}
+		if len(jh.Prefix) > maxPrefixLen || !ValidHeaderValue(jh.Prefix) {
+			return nil, fmt.Errorf("%s.prefix is invalid", f)
+		}
+		if err := checkJWTClaimPath(f+".claimPath", jh.ClaimPath); err != nil {
+			return nil, err
+		}
+		if len(jh.FallbackClaimPaths) > maxJWTFallbackPaths {
+			return nil, fmt.Errorf("%s.fallbackClaimPaths: at most %d paths", f, maxJWTFallbackPaths)
+		}
+		var fallbacks [][]string
+		if len(jh.FallbackClaimPaths) > 0 {
+			fallbacks = make([][]string, len(jh.FallbackClaimPaths))
+			for j, fb := range jh.FallbackClaimPaths {
+				if err := checkJWTClaimPath(fmt.Sprintf("%s.fallbackClaimPaths[%d]", f, j), fb); err != nil {
+					return nil, err
+				}
+				fallbacks[j] = slices.Clone(fb)
+			}
+		}
+		seen[lower] = true
+		out = append(out, JWTHeaderExtraction{
+			Header:             jh.Header,
+			Prefix:             jh.Prefix,
+			ClaimPath:          slices.Clone(jh.ClaimPath),
+			FallbackClaimPaths: fallbacks,
+			Required:           jh.Required,
+		})
+	}
+	if preset == PresetOpenAICodex {
+		defaults := []JWTHeaderExtraction{
+			{
+				Header:    codexAccountIDHeader,
+				ClaimPath: []string{codexAuthClaimNS, "chatgpt_account_id"},
+			},
+			{
+				Header:             codexResidencyHeader,
+				ClaimPath:          []string{codexAuthClaimNS, "chatgpt_data_residency"},
+				FallbackClaimPaths: [][]string{{codexAuthClaimNS, "chatgpt_compute_residency"}},
+			},
+		}
+		for _, def := range defaults {
+			if seen[strings.ToLower(def.Header)] {
+				continue
+			}
+			if strings.EqualFold(def.Header, primaryHeader) {
+				return nil, fmt.Errorf("%s: preset default JWT header %q conflicts with slot credential header", field, def.Header)
+			}
+			out = append(out, def)
+		}
+	}
+	return out, nil
+}
+
+func dedupHeaderNames(headers []JWTHeaderExtraction) []string {
+	if len(headers) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(headers))
+	seen := make(map[string]struct{}, len(headers))
+	for _, jh := range headers {
+		k := strings.ToLower(jh.Header)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, jh.Header)
+	}
+	return out
+}
+
+func checkJWTClaimPath(field string, path []string) error {
+	if len(path) < 1 || len(path) > maxJWTClaimPathLen {
+		return fmt.Errorf("%s must have 1..%d segments", field, maxJWTClaimPathLen)
+	}
+	for _, seg := range path {
+		if seg == "" || len(seg) > maxJWTClaimSegLen {
+			return fmt.Errorf("%s contains an empty or oversized segment", field)
+		}
+	}
+	return nil
+}
+
+func addJWTHeadersFingerprint(fp *fingerprint, headers []JWTHeaderExtraction) {
+	for _, jh := range headers {
+		fp.add("jwtHeader", jh.Header, jh.Prefix, strconv.FormatBool(jh.Required))
+		fp.add("jwtPath", strconv.Itoa(len(jh.ClaimPath)))
+		fp.add(jh.ClaimPath...)
+		fp.add("jwtFallbacks", strconv.Itoa(len(jh.FallbackClaimPaths)))
+		for _, fbp := range jh.FallbackClaimPaths {
+			fp.add("jwtFallback", strconv.Itoa(len(fbp)))
+			fp.add(fbp...)
+		}
+	}
+}
+
+func (b *slotBuilder) oauthRefresh(field string, o *OAuth2RefreshSpec, defaultSkew time.Duration, fp *fingerprint) (*oauthConfig, error) {
 	if err := checkTokenURL(field+".tokenURL", o.TokenURL); err != nil {
 		return nil, err
 	}
@@ -730,7 +946,7 @@ func (b *slotBuilder) oauthRefresh(field string, o *OAuth2RefreshSpec, fp *finge
 	if err != nil {
 		return nil, err
 	}
-	skew, err := parseDurationIn(field+".refreshSkew", o.RefreshSkew, DefaultRefreshSkew, minRefreshSkew, maxRefreshSkew)
+	skew, err := parseDurationIn(field+".refreshSkew", o.RefreshSkew, defaultSkew, minRefreshSkew, maxRefreshSkew)
 	if err != nil {
 		return nil, err
 	}

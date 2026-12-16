@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-var allProtocols = []Protocol{Passthrough, OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, OpenAIEmbeddingsToGemini}
+var allProtocols = []Protocol{Passthrough, OpenAIChatToAnthropic, AnthropicToOpenAIChat, OpenAIChatToGemini, OpenAIEmbeddingsToGemini, OpenAIChatToOpenAIResponses}
 
 var requestSeeds = []string{
 	`{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":[{"type":"text","text":"t"},` +
@@ -29,6 +29,8 @@ var responseSeeds = []string{
 	`{"candidates":[{"content":{"parts":[{"text":"a","thought":true},{"functionCall":{"name":"f","args":{}}}]},` +
 		`"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1}}`,
 	`{"embeddings":[{"values":[1,2]}]}`,
+	`{"id":"resp_1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]},{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"}],"usage":{"input_tokens":10,"output_tokens":2}}`,
+	"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}\n\n",
 	`{"error":{"message":"m","type":"t","code":"c"}}`,
 }
 
@@ -109,7 +111,7 @@ func TestNoPanicOnCorruptInput(t *testing.T) {
 
 func TestNoPanicOnCorruptStreams(t *testing.T) {
 	r := rand.New(rand.NewPCG(7, 13))
-	for _, s := range []string{anthropicStream, deepseekStream, geminiStream} {
+	for _, s := range []string{anthropicStream, deepseekStream, geminiStream, responsesStream} {
 		for i := 0; i <= len(s); i += 7 {
 			exerciseStream(t, s[:i])
 		}
@@ -131,7 +133,7 @@ func FuzzBodies(f *testing.F) {
 }
 
 func FuzzStreams(f *testing.F) {
-	for _, s := range []string{anthropicStream, deepseekStream, geminiStream} {
+	for _, s := range []string{anthropicStream, deepseekStream, geminiStream, responsesStream} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, in string) { exerciseStream(t, in) })

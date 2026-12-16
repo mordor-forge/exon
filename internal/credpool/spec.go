@@ -29,6 +29,11 @@ const (
 	AuthStylePublicClient      = "PublicClient"
 )
 
+// Slot presets.
+const (
+	PresetOpenAICodex = "OpenAICodex"
+)
+
 const redacted = "[REDACTED]"
 
 // redactURL renders raw as scheme://host + escaped path: userinfo, query and
@@ -102,6 +107,36 @@ type HeaderValueSpec struct {
 	Value string `json:"value"`
 }
 
+// JWTHeaderExtraction extracts a string claim from a slot's JWT access token
+// and injects it as an upstream HTTP header. Extracted claim values are
+// sensitive and are never logged, echoed or exported.
+type JWTHeaderExtraction struct {
+	Header             string     `json:"header"`
+	Prefix             string     `json:"prefix,omitempty"`
+	ClaimPath          []string   `json:"claimPath"`
+	FallbackClaimPaths [][]string `json:"fallbackClaimPaths,omitempty"`
+	Required           bool       `json:"required,omitempty"`
+}
+
+// String implements fmt.Stringer (configuration metadata only; no secrets).
+func (j JWTHeaderExtraction) String() string {
+	return fmt.Sprintf("JWTHeaderExtraction{Header:%s Prefix:%q ClaimPath:%v FallbackClaimPaths:%d Required:%v}",
+		j.Header, j.Prefix, j.ClaimPath, len(j.FallbackClaimPaths), j.Required)
+}
+
+// GoString implements fmt.GoStringer.
+func (j JWTHeaderExtraction) GoString() string { return j.String() }
+
+// LogValue implements slog.LogValuer.
+func (j JWTHeaderExtraction) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("header", j.Header),
+		slog.Any("claimPath", j.ClaimPath),
+		slog.Int("fallbacks", len(j.FallbackClaimPaths)),
+		slog.Bool("required", j.Required),
+	)
+}
+
 // SecretHeaderSpec injects a secret-backed header.
 type SecretHeaderSpec struct {
 	Header       string     `json:"header"`
@@ -156,7 +191,7 @@ func tlsString(t *TLSSpec) string {
 
 // OAuth2RefreshSpec configures an RFC 6749 refresh_token grant.
 type OAuth2RefreshSpec struct {
-	TokenURL                 string     `json:"tokenURL"`
+	TokenURL                 string     `json:"tokenURL,omitempty"`
 	ClientID                 string     `json:"clientID,omitempty"`
 	ClientIDSecretKeyRef     *SecretRef `json:"clientIDSecretKeyRef,omitempty"`
 	ClientSecretRef          *SecretRef `json:"clientSecretRef,omitempty"`
@@ -249,11 +284,14 @@ type SlotSpec struct {
 	Name                    string                       `json:"name"`
 	Type                    string                       `json:"type"`
 	Tier                    string                       `json:"tier,omitempty"`
+	Preset                  string                       `json:"preset,omitempty"`
 	Tenants                 []string                     `json:"tenants,omitempty"`
 	Disabled                bool                         `json:"disabled,omitempty"`
 	CooldownOnStatus        []int32                      `json:"cooldownOnStatus,omitempty"`
 	ExtraHeaders            []HeaderValueSpec            `json:"extraHeaders,omitempty"`
 	ExtraSecretHeaders      []SecretHeaderSpec           `json:"extraSecretHeaders,omitempty"`
+	JWTHeaders              []JWTHeaderExtraction        `json:"jwtHeaders,omitempty"`
+	UsageURL                string                       `json:"usageURL,omitempty"`
 	StaticHeader            *SecretHeaderSpec            `json:"staticHeader,omitempty"`
 	OAuth2Refresh           *OAuth2RefreshSpec           `json:"oauth2Refresh,omitempty"`
 	OAuth2ClientCredentials *OAuth2ClientCredentialsSpec `json:"oauth2ClientCredentials,omitempty"`
@@ -263,8 +301,8 @@ type SlotSpec struct {
 // String implements fmt.Stringer, redacting every secret.
 func (s SlotSpec) String() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "SlotSpec{Name:%s Type:%s Tier:%s Tenants:%v Disabled:%v CooldownOnStatus:%v ExtraHeaders:%d ExtraSecretHeaders:[",
-		s.Name, s.Type, s.Tier, s.Tenants, s.Disabled, s.CooldownOnStatus, len(s.ExtraHeaders))
+	fmt.Fprintf(&b, "SlotSpec{Name:%s Type:%s Tier:%s Preset:%s Tenants:%v Disabled:%v CooldownOnStatus:%v ExtraHeaders:%d ExtraSecretHeaders:[",
+		s.Name, s.Type, s.Tier, s.Preset, s.Tenants, s.Disabled, s.CooldownOnStatus, len(s.ExtraHeaders))
 	for i, h := range s.ExtraSecretHeaders {
 		if i > 0 {
 			b.WriteByte(' ')
@@ -272,6 +310,19 @@ func (s SlotSpec) String() string {
 		b.WriteString(h.String())
 	}
 	b.WriteString("]")
+	if len(s.JWTHeaders) > 0 {
+		b.WriteString(" JWTHeaders:[")
+		for i, jh := range s.JWTHeaders {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(jh.String())
+		}
+		b.WriteString("]")
+	}
+	if s.UsageURL != "" {
+		b.WriteString(" UsageURL:" + redactURL(s.UsageURL))
+	}
 	if s.StaticHeader != nil {
 		b.WriteString(" StaticHeader:" + s.StaticHeader.String())
 	}
@@ -294,7 +345,8 @@ func (s SlotSpec) GoString() string { return s.String() }
 // LogValue implements slog.LogValuer.
 func (s SlotSpec) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("name", s.Name), slog.String("type", s.Type), slog.String("tier", s.Tier),
-		slog.Int("tenants", len(s.Tenants)), slog.Bool("disabled", s.Disabled))
+		slog.String("preset", s.Preset), slog.String("usageURL", redactURL(s.UsageURL)),
+		slog.Int("jwtHeaders", len(s.JWTHeaders)), slog.Int("tenants", len(s.Tenants)), slog.Bool("disabled", s.Disabled))
 }
 
 // PoolSpec is the user-facing credential pool (ExternalBackend

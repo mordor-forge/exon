@@ -1,6 +1,7 @@
 package observability
 
 import (
+	"math"
 	"sort"
 	"strconv"
 	"sync"
@@ -34,6 +35,12 @@ const (
 	TokensReasoning  = "reasoning"
 )
 
+// Subscription quota window names (exon_subscription_quota_*{window}).
+const (
+	QuotaWindowPrimary   = "primary"
+	QuotaWindowSecondary = "secondary"
+)
+
 // Bounded fallback label values.
 const (
 	// OtherLabel replaces any label value that is not a configured name.
@@ -46,6 +53,7 @@ var (
 	credOutcomes  = set(CredOK, CredCooldownSkip, CredOAuthError, CredExpired, CredExhausted)
 	routeOutcomes = set(RouteOK, RouteFailover, RouteModelNotFound, RouteUnavailable, RouteTranslateError, RoutePolicyError)
 	tokenKinds    = set(TokensPrompt, TokensCompletion, TokensCacheRead, TokensCacheWrite, TokensReasoning)
+	quotaWindows  = set(QuotaWindowPrimary, QuotaWindowSecondary)
 )
 
 func set(vs ...string) map[string]struct{} {
@@ -91,6 +99,18 @@ type credCounters struct {
 type CredentialSample struct {
 	Backend, Slot string
 	Active        bool
+}
+
+// QuotaWindowSample is the live rate-limit state of one subscription
+// quota window of a credential slot. Window is bounded to "primary" or
+// "secondary"; callers omit placeholder windows (window_minutes == 0).
+type QuotaWindowSample struct {
+	Backend       string
+	Slot          string
+	Window        string  // bounded: "primary" or "secondary"
+	UsedRatio     float64 // clamped [0, 1]
+	WindowSeconds float64 // > 0 when known (e.g. 18000 for 5h, 604800 for 7d)
+	ResetUnix     float64 // > 0 when known (unix epoch seconds)
 }
 
 // CredentialEvents adapts the registry to the credential pool event hooks
@@ -155,6 +175,14 @@ func (r *Registry) OAuthRefreshCount(backend, slot, outcome string) uint64 {
 func (r *Registry) SetCredentialSource(fn func() []CredentialSample) {
 	r.govMu.Lock()
 	r.credSource = fn
+	r.govMu.Unlock()
+}
+
+// SetQuotaSource installs the callback that lists live subscription quota
+// windows at collection time (exon_subscription_quota_*).
+func (r *Registry) SetQuotaSource(fn func() []QuotaWindowSample) {
+	r.govMu.Lock()
+	r.quotaSource = fn
 	r.govMu.Unlock()
 }
 
@@ -288,7 +316,21 @@ func lessAI(a, b aiKey) bool {
 	return a.v < b.v
 }
 
-// collectAI renders the credential pool and model routing families.
+func clampRatio(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 1
+	}
+	return v
+}
+
+func finitePositive(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
+}
+
+// collectAI renders the credential pool, subscription quota and model routing families.
 func (r *Registry) collectAI(routes []*RouteMetrics) []Family {
 	sel := Family{Name: "exon_credential_selections", Help: "Credential slot selection decisions by backend, slot and outcome.", Type: Counter}
 	cool := Family{Name: "exon_credential_cooldowns", Help: "Credential slot cooldowns by backend, slot and upstream status.", Type: Counter}
@@ -305,8 +347,12 @@ func (r *Registry) collectAI(routes []*RouteMetrics) []Family {
 		}
 	}
 	active := Family{Name: "exon_credential_cooldown_active", Help: "1 while a credential slot is cooling down.", Type: Gauge}
+	quotaUsed := Family{Name: "exon_subscription_quota_used_ratio", Help: "Observed subscription quota utilization ratio (0..1) by backend, slot and window.", Type: Gauge}
+	quotaWin := Family{Name: "exon_subscription_quota_window_seconds", Help: "Duration of the subscription quota window in seconds by backend, slot and window.", Type: Gauge}
+	quotaReset := Family{Name: "exon_subscription_quota_reset_timestamp_seconds", Help: "Unix timestamp when the subscription quota window resets by backend, slot and window.", Type: Gauge}
 	r.govMu.RLock()
 	src := r.credSource
+	qsrc := r.quotaSource
 	r.govMu.RUnlock()
 	if src != nil {
 		cs := src()
@@ -322,6 +368,36 @@ func (r *Registry) collectAI(routes []*RouteMetrics) []Family {
 				v = 1
 			}
 			active.Samples = append(active.Samples, Sample{[]Label{{"backend", c.Backend}, {"slot", c.Slot}}, v})
+		}
+	}
+	if qsrc != nil {
+		raw := qsrc()
+		qs := make([]QuotaWindowSample, len(raw))
+		for i, q := range raw {
+			q.Window = bounded(q.Window, quotaWindows)
+			qs[i] = q
+		}
+		sort.SliceStable(qs, func(i, j int) bool {
+			if qs[i].Backend != qs[j].Backend {
+				return qs[i].Backend < qs[j].Backend
+			}
+			if qs[i].Slot != qs[j].Slot {
+				return qs[i].Slot < qs[j].Slot
+			}
+			return qs[i].Window < qs[j].Window
+		})
+		for i, q := range qs {
+			if i+1 < len(qs) && qs[i+1].Backend == q.Backend && qs[i+1].Slot == q.Slot && qs[i+1].Window == q.Window {
+				continue
+			}
+			ls := []Label{{"backend", q.Backend}, {"slot", q.Slot}, {"window", q.Window}}
+			quotaUsed.Samples = append(quotaUsed.Samples, Sample{ls, clampRatio(q.UsedRatio)})
+			if finitePositive(q.WindowSeconds) {
+				quotaWin.Samples = append(quotaWin.Samples, Sample{ls, q.WindowSeconds})
+			}
+			if finitePositive(q.ResetUnix) {
+				quotaReset.Samples = append(quotaReset.Samples, Sample{ls, q.ResetUnix})
+			}
 		}
 	}
 	dec := Family{Name: "exon_model_route_decisions", Help: "ModelRouterPolicy decisions by tenant, provider, model route and outcome.", Type: Counter}
@@ -340,5 +416,5 @@ func (r *Registry) collectAI(routes []*RouteMetrics) []Family {
 			}
 		}
 	}
-	return []Family{sel, cool, active, oauth, dec, tok}
+	return []Family{sel, cool, active, oauth, quotaUsed, quotaWin, quotaReset, dec, tok}
 }

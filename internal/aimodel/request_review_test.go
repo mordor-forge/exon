@@ -20,6 +20,8 @@ func TestTranslatedRequestEmptySlices(t *testing.T) {
 			map[string]string{"tools": ""}},
 		{OpenAIChatToGemini, `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[]}`,
 			map[string]string{"tools": ""}},
+		{OpenAIChatToOpenAIResponses, `{"model":"m","messages":[],"tools":[]}`,
+			map[string]string{"input": `[]`, "tools": ""}},
 	}
 	for _, c := range cases {
 		req := build(t, c.p, c.body, "m")

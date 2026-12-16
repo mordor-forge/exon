@@ -77,6 +77,7 @@ func New(ctx context.Context, opts Options) *Runtime {
 	metrics.SetGovernorSource(proxy.GovernorSource(table))
 	metrics.SetGuardSource(proxy.GuardSource(table))
 	metrics.SetCredentialSource(proxy.CredentialSource(table))
+	metrics.SetQuotaSource(proxy.QuotaSource(table))
 	transports := proxy.NewHTTPTransportFactory()
 	h := proxy.NewHandler(table, transports, metrics)
 	h.Logger = log

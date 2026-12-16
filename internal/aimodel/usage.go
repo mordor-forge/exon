@@ -190,11 +190,12 @@ func ParseUsage(body []byte) Usage {
 	return u
 }
 
-// maxTapLine caps the SSE line a tap retains.
-const maxTapLine = 64 << 10
+// maxTapLine caps the SSE line a tap retains (large enough for Responses API
+// response.completed frames carrying full output + encrypted reasoning).
+const maxTapLine = 512 << 10
 
 // SSETap passively parses usage from an SSE stream as it is copied to the
-// client. It only ever holds the current partial line (at most 64 KiB);
+// client. It only ever holds the current partial line (at most 512 KiB);
 // longer lines are skipped.
 type SSETap struct {
 	line     []byte

@@ -152,12 +152,15 @@ type requestState struct {
 	eligible bool // BPRG active mode (abort-and-restart) for this request
 
 	// Credential pool of the current attempt's backend (nil: none).
-	credPool      *credpool.Pool
-	lease         *credpool.Lease
-	credTried     credpool.Tried                    // slots that already failed over on credPool
-	credTriedBy   map[*credpool.Pool]credpool.Tried // credTried of other backends of this request
-	credFailovers int                               // credential failovers of the current attempt loop
-	credRetry     time.Duration                     // Retry-After of an exhausted pool
+	credPool        *credpool.Pool
+	lease           *credpool.Lease
+	quota           *credpool.SubscriptionQuota       // subscription quota headers observed on this attempt
+	credTried       credpool.Tried                    // slots that already failed over on credPool
+	credTriedBy     map[*credpool.Pool]credpool.Tried // credTried of other backends of this request
+	credRefreshed   credpool.Tried                    // OAuth2 slots already refreshed once on 401 on credPool
+	credRefreshedBy map[*credpool.Pool]credpool.Tried // credRefreshed of other backends of this request
+	credFailovers   int                               // credential failovers of the current attempt loop
+	credRetry       time.Duration                     // Retry-After of an exhausted pool
 
 	// guard overrides rule.Guard for admission (a model route's primary
 	// target guard); targetGuard is the guard of the current model target
@@ -379,7 +382,7 @@ func (h *Handler) forward(w http.ResponseWriter, st *requestState) observability
 		limit := retryLimit
 		// CredBufferLimit 0 means "no credential failover buffer": never
 		// let it turn a streamed body into a (blocking) 0-byte buffer.
-		if cl := rule.CredBufferLimit; cl > 0 && cl > limit && r.ContentLength <= cl {
+		if cl := ruleCredBufferLimit(rule); cl > 0 && cl > limit && r.ContentLength <= cl {
 			limit = cl
 		}
 		if limit < 0 {
@@ -567,14 +570,18 @@ func (h *Handler) acquireCredential(st *requestState, ep *router.PickedEndpoint)
 	}
 	if pool != st.credPool {
 		// Another backend of a weighted rule: remember which slots of the
-		// previous pool this request already burnt.
+		// previous pool this request already burnt or refreshed.
 		if st.credPool != nil {
 			if st.credTriedBy == nil {
 				st.credTriedBy = map[*credpool.Pool]credpool.Tried{}
 			}
 			st.credTriedBy[st.credPool] = st.credTried
+			if st.credRefreshedBy == nil {
+				st.credRefreshedBy = map[*credpool.Pool]credpool.Tried{}
+			}
+			st.credRefreshedBy[st.credPool] = st.credRefreshed
 		}
-		st.credPool, st.credTried = pool, st.credTriedBy[pool]
+		st.credPool, st.credTried, st.credRefreshed = pool, st.credTriedBy[pool], st.credRefreshedBy[pool]
 	}
 	if pool == nil {
 		return endDone
@@ -686,6 +693,7 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 	r := st.r
 	st.attempts++
 	st.lastEP = ep
+	st.quota = nil
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
@@ -846,9 +854,12 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 }
 
 // preCommit inspects an upstream response before anything is committed
-// downstream. A status in the leased slot's cooldownOnStatus cools the slot
-// down and, when the body can be replayed and the pool's failover budget
-// allows, retries on the next slot. Otherwise a status in the
+// downstream. Subscription quota headers are captured passively on every
+// leased response. On 401 from an OAuth2 slot with a replayable request, the
+// cached token is invalidated and the same slot is retried once transparently
+// via singleflight refresh. A status in the leased slot's cooldownOnStatus
+// cools the slot down and, when the body can be replayed and the pool's
+// failover budget allows, retries on the next slot. Otherwise a status in the
 // ModelRouterPolicy's failoverOnStatus advances to the next target. It
 // returns resDone to forward the response.
 func (h *Handler) preCommit(st *requestState, resp *http.Response) attemptResult {
@@ -856,9 +867,19 @@ func (h *Handler) preCommit(st *requestState, resp *http.Response) attemptResult
 	status := resp.StatusCode
 	if l := st.lease; l != nil {
 		pool := st.credPool
+		if q := credpool.ParseCodexRateLimitHeaders(resp.Header, h.clock().Now()); q != nil {
+			pool.RecordQuota(l, q)
+			st.quota = q
+		}
 		if status == http.StatusUnauthorized {
 			// A rejected OAuth2 access token is refreshed on next use.
 			pool.Invalidate(l)
+			if l.CanRefresh() && replayable && !st.credRefreshed.Has(l.Index) {
+				st.credRefreshed = st.credRefreshed.With(l.Index)
+				h.logger().Debug("oauth credential rejected with 401; refreshing and retrying once",
+					"route", st.rule.Key, "backend", pool.BackendID(), "slot", l.Slot)
+				return resCredFailover
+			}
 		}
 		if l.CooldownOn(status) {
 			d := pool.Cooldown(l, status, resp.Header.Get("Retry-After"))
@@ -879,6 +900,31 @@ func (h *Handler) preCommit(st *requestState, resp *http.Response) attemptResult
 		return resTargetFailover
 	}
 	return resDone
+}
+
+// ruleCredBufferLimit returns the request body buffer limit for credential
+// failover or single-shot OAuth2 401 refresh-and-retry on static routes.
+func ruleCredBufferLimit(rule *router.CompiledRule) int64 {
+	limit := rule.CredBufferLimit
+	if rule.Picker == nil {
+		return limit
+	}
+	for _, ep := range rule.Picker.Endpoints() {
+		if ep.Pool == nil || ep.Pool.CredentialPool == nil {
+			continue
+		}
+		cp := ep.Pool.CredentialPool
+		if cp.MaxFailoverBodyBytes <= limit {
+			continue
+		}
+		for _, sc := range cp.Slots {
+			if !sc.Disabled && (sc.Type == credpool.TypeOAuth2Refresh || sc.Type == credpool.TypeOAuth2ClientCredentials) {
+				limit = cp.MaxFailoverBodyBytes
+				break
+			}
+		}
+	}
+	return limit
 }
 
 // errClass returns a coarse, secret-free error description for logs.
@@ -962,6 +1008,9 @@ func (h *Handler) outboundRequest(ctx context.Context, st *requestState, ep *rou
 		out.Header.Set(ah.Name, ah.Value)
 	}
 	if l := st.lease; l != nil {
+		for _, name := range l.StripHeaders {
+			out.Header.Del(name)
+		}
 		for _, hd := range l.Headers {
 			out.Header.Set(hd.Name, hd.Value)
 		}

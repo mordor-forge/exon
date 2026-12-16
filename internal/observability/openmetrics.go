@@ -137,6 +137,7 @@ type Registry struct {
 	jwks        sync.Map // issuer -> *[2]atomic.Uint64 (ok, error)
 	cred        credCounters
 	credSource  func() []CredentialSample
+	quotaSource func() []QuotaWindowSample
 }
 
 // NewRegistry creates an empty registry.

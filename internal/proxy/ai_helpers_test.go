@@ -54,7 +54,11 @@ func newAIStack(t *testing.T, ir *router.SnapshotIR, clk *fakeClock) *stack {
 	RetainMetrics(metrics, c)
 	metrics.SetGovernorSource(GovernorSource(table))
 	metrics.SetCredentialSource(CredentialSource(table))
+	metrics.SetQuotaSource(QuotaSource(table))
 	h := NewHandler(table, NewHTTPTransportFactory(), metrics)
+	if clk != nil {
+		h.Clock = clk
+	}
 	h.Logger = log
 	srv := NewServer(ServerConfig{HTTPAddr: "127.0.0.1:0", ShutdownTimeout: 2 * time.Second}, h)
 	if err := srv.Start(); err != nil {

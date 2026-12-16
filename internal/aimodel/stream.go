@@ -157,6 +157,8 @@ func (s *StreamTranslator) Run(src io.Reader, dst io.Writer, flush func()) (Usag
 		return s.openAIToAnthropic(r, w)
 	case OpenAIChatToGemini:
 		return s.geminiToOpenAI(r, w)
+	case OpenAIChatToOpenAIResponses:
+		return s.responsesToOpenAI(r, w)
 	}
 	// Passthrough (and non-streaming protocols): copy bytes, tapping usage.
 	tap := NewSSETap()
