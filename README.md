@@ -402,7 +402,10 @@ last, so the slot always wins over route filters and `authHeaders`.
   A credential failover is never fed to BPRG.
 - **Exhaustion:** every eligible slot cooling down gets `429
   credentials_exhausted` with `Retry-After`; no usable slot at all gets
-  `503 credentials_unavailable`.
+  `503 credentials_unavailable`. A request that the upstream already turned
+  away gets the upstream's own response instead when no other credential can
+  take over (the next slot gets no token, or a refused token is not renewed),
+  unless another model target is left.
 - **`OAuth2Refresh` / `OAuth2ClientCredentials`** refresh access tokens in
   memory with single-flight, a `refreshSkew` margin, no redirects, a 64 KiB
   response cap and a redacted token URL. A rotated refresh token is kept in

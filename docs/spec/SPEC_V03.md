@@ -109,6 +109,8 @@ Every incoming request executes in this exact, fail-closed order (extending `SPE
    │            • Mark slot in cooldown (`Retry-After` clamped to `[1s, maxCooldown]`, else `defaultCooldown`).
    │            • If body is replayable and another eligible slot exists in this pool (within
    │              `maxFailoverAttempts`), retry on the next slot WITHOUT polluting BPRG observations.
+   │              Keep the upstream response until that slot has resolved: if no slot does, advance to
+   │              `T[i+1]` as below, or else return this response (never a synthesized 429 / 503).
    │            • Otherwise, if another candidate target `T[i+1]` exists and status is in
    │              `ModelRouterPolicy.failoverOnStatus` (pre-commit!), advance to `T[i+1]`.
    │    • If target `T` fails pre-commit with transport/dial/cold-backend error or status in
