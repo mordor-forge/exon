@@ -161,6 +161,7 @@ type requestState struct {
 	credRefreshedBy map[*credpool.Pool]credpool.Tried // credRefreshed of other backends of this request
 	credFailovers   int                               // credential failovers of the current attempt loop
 	credRetry       time.Duration                     // Retry-After of an exhausted pool
+	credNext        *credpool.Lease                   // leased for the next attempt while the last response was still open
 
 	// guard overrides rule.Guard for admission (a model route's primary
 	// target guard); targetGuard is the guard of the current model target
@@ -563,6 +564,11 @@ func (h *Handler) runAttempts(w http.ResponseWriter, st *requestState, picker *r
 // acquireCredential leases a credential slot for ep's backend (when it has
 // a credential pool). It returns endDone on success (or without a pool).
 func (h *Handler) acquireCredential(st *requestState, ep *router.PickedEndpoint) loopEnd {
+	if st.credNext != nil {
+		// Same backend: a credential failover pins the endpoint.
+		st.lease, st.credNext = st.credNext, nil
+		return endDone
+	}
 	st.lease = nil
 	var pool *credpool.Pool
 	if st.rt != nil {
@@ -586,24 +592,58 @@ func (h *Handler) acquireCredential(st *requestState, ep *router.PickedEndpoint)
 	if pool == nil {
 		return endDone
 	}
-	l, err := pool.Acquire(st.r.Context(), st.tenant, st.credTried)
-	if err != nil {
-		var ex *credpool.ExhaustedError
-		switch {
-		case errors.As(err, &ex):
-			st.credRetry = ex.RetryAfter
-			return endCredExhausted
-		case st.r.Context().Err() != nil:
-			if h.tokenExpired(st, st.r) {
-				return endExpired
-			}
-			return endClientGone
-		default:
-			return endCredUnavailable
-		}
-	}
+	l, end := h.leaseSlot(st)
 	st.lease = l
-	return endDone
+	return end
+}
+
+// leaseSlot leases a slot of st.credPool that this request has not tried yet.
+// The lease is nil unless it returns endDone.
+func (h *Handler) leaseSlot(st *requestState) (*credpool.Lease, loopEnd) {
+	l, err := st.credPool.Acquire(st.r.Context(), st.tenant, st.credTried)
+	if err == nil {
+		return l, endDone
+	}
+	var ex *credpool.ExhaustedError
+	switch {
+	case errors.As(err, &ex):
+		st.credRetry = ex.RetryAfter
+		return nil, endCredExhausted
+	case st.r.Context().Err() != nil:
+		if h.tokenExpired(st, st.r) {
+			return nil, endExpired
+		}
+		return nil, endClientGone
+	default:
+		return nil, endCredUnavailable
+	}
+}
+
+// nextCredential leases the slot that takes over after the upstream turned
+// the current one away with status. The response stays open meanwhile (disarm
+// keeps the governor's timer off it): when no other credential can be had, it
+// is worth more to the client than a synthesized 429 or 503, and kept is true.
+func (h *Handler) nextCredential(st *requestState, status int, disarm func() bool) (res attemptResult, kept bool) {
+	if !disarm() {
+		// The timer already cancelled the response: nothing is left to keep.
+		return resCredFailover, false
+	}
+	l, end := h.leaseSlot(st)
+	switch end {
+	case endDone:
+		st.credNext = l
+		return resCredFailover, false
+	case endExpired:
+		return resExpired, false
+	case endClientGone:
+		return resClientGone, false
+	}
+	if ai := st.ai; ai != nil && ai.hasNext && (canAdvance(ai.cfg, end) || ai.cfg.FailoverOn(status)) {
+		return resTargetFailover, false
+	}
+	h.logger().Debug("no other credential; forwarding the upstream response", "route", st.rule.Key,
+		"backend", st.credPool.BackendID(), "status", status, "reason", end.String())
+	return resDone, true
 }
 
 // writeLoopEnd writes the error response of a loop that ended without one
@@ -698,6 +738,11 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 	defer cancel()
 
 	var state atomic.Int32
+	// disarm keeps the timer from aborting this attempt from here on. It
+	// reports false when the timer already did.
+	disarm := func() bool {
+		return !bounded || state.CompareAndSwap(stPending, stCommitted) || state.Load() == stCommitted
+	}
 	if bounded {
 		timer := time.AfterFunc(timeout, func() {
 			if state.CompareAndSwap(stPending, stAborted) {
@@ -726,12 +771,17 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 	}
 	start := clk.Now()
 	recorded := false
+	// kept: the credential was turned away and no other could be had. Like any
+	// credential failover, that is no service-time sample (AT-V03-07).
+	kept := false
 	var attemptOutcome = observability.AttemptAbort
 	// Survivorship-bias guard: any exit without an explicit record (client
 	// disconnect, panic) is recorded as an abort with the true elapsed time.
 	defer func() {
 		if !recorded {
-			h.recordObs(st, bprg.OutcomeAbort, clk.Now().Sub(start).Seconds())
+			if !kept {
+				h.recordObs(st, bprg.OutcomeAbort, clk.Now().Sub(start).Seconds())
+			}
 			h.countAttempt(st, observability.AttemptAbort)
 		}
 		if st.tracing {
@@ -747,7 +797,7 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 	record := func(oc bprg.Outcome, ao observability.AttemptOutcome, observe bool) {
 		recorded = true
 		attemptOutcome = ao
-		if observe {
+		if observe && !kept {
 			h.recordObs(st, oc, clk.Now().Sub(start).Seconds())
 		}
 		h.countAttempt(st, ao)
@@ -785,7 +835,8 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 		}
 	}
 
-	if pre := h.preCommit(st, resp); pre != resDone {
+	var pre attemptResult
+	if pre, kept = h.preCommit(st, resp, disarm); pre != resDone {
 		// A credential cooldown or target failover status: the response is
 		// discarded before anything reaches the client, and it is not a
 		// service-time sample of this route (AT-V03-07).
@@ -822,7 +873,7 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 	}
 	// Commit point: disarm the timer. If it already fired, this attempt is
 	// an abort even though headers (or the body) arrived.
-	if bounded && !state.CompareAndSwap(stPending, stCommitted) {
+	if !disarm() {
 		_ = resp.Body.Close()
 		record(bprg.OutcomeAbort, observability.AttemptAbort, true)
 		return resTimerAbort, observability.ReqErr
@@ -861,8 +912,9 @@ func (h *Handler) attempt(w http.ResponseWriter, st *requestState, ep *router.Pi
 // cools the slot down and, when the body can be replayed and the pool's
 // failover budget allows, retries on the next slot. Otherwise a status in the
 // ModelRouterPolicy's failoverOnStatus advances to the next target. It
-// returns resDone to forward the response.
-func (h *Handler) preCommit(st *requestState, resp *http.Response) attemptResult {
+// returns resDone to forward the response; kept is true when that is only
+// because no other credential could be had (see nextCredential).
+func (h *Handler) preCommit(st *requestState, resp *http.Response, disarm func() bool) (res attemptResult, kept bool) {
 	replayable := !st.hasBody || st.body != nil
 	status := resp.StatusCode
 	if l := st.lease; l != nil {
@@ -878,7 +930,7 @@ func (h *Handler) preCommit(st *requestState, resp *http.Response) attemptResult
 				st.credRefreshed = st.credRefreshed.With(l.Index)
 				h.logger().Debug("oauth credential rejected with 401; refreshing and retrying once",
 					"route", st.rule.Key, "backend", pool.BackendID(), "slot", l.Slot)
-				return resCredFailover
+				return h.nextCredential(st, status, disarm)
 			}
 		}
 		if l.CooldownOn(status) {
@@ -892,14 +944,14 @@ func (h *Handler) preCommit(st *requestState, resp *http.Response) attemptResult
 			if replayable && st.credFailovers < pool.Config().MaxFailoverAttempts && pool.HasEligible(st.tenant, tried) {
 				st.credFailovers++
 				st.credTried = tried
-				return resCredFailover
+				return h.nextCredential(st, status, disarm)
 			}
 		}
 	}
 	if ai := st.ai; ai != nil && ai.hasNext && replayable && ai.cfg.FailoverOn(status) {
-		return resTargetFailover
+		return resTargetFailover, false
 	}
-	return resDone
+	return resDone, false
 }
 
 // ruleCredBufferLimit returns the request body buffer limit for credential
