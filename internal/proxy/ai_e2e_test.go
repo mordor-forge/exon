@@ -600,7 +600,8 @@ func TestTranslatedStreamTokenExpiry(t *testing.T) {
 	mr := buildModels(t, aimodel.PolicySpec{Routes: []aimodel.RouteSpec{{Name: "claude", Match: aimodel.MatchSpec{Default: true},
 		Targets: []aimodel.TargetSpec{target("anthropic", "anthropic", "OpenAIChatToAnthropic")}}}})
 	s := newAIStack(t, modelIR(mr, router.RouteRule{Auth: pa, Guard: g}, pool), nil)
-	exp := time.Now().Truncate(time.Second).Add(time.Second)
+	// At least one whole second: the stream must start before it ends.
+	exp := time.Now().Truncate(time.Second).Add(2 * time.Second)
 	claims := iss.Claims(audA, "alice", time.Minute, nil)
 	claims["exp"] = exp.Unix()
 	req, _ := http.NewRequest(http.MethodPost, s.base+"/v1/chat/completions",
