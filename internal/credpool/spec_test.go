@@ -151,7 +151,7 @@ func TestBuildCAAndLocalResolver(t *testing.T) {
 
 // Every spec/config/lease/header type redacts secrets under fmt and slog.
 func TestRedaction(t *testing.T) {
-	secrets := []string{"sk-live-SECRET1", "client-secret-SECRET2", "refresh-SECRET3", "qsecretSECRET4", "hunter2SECRET5",
+	secrets := []string{"sk-live-SECRET1", "client-secret-SECRET2", "refresh-SECRET3", "qsecretSECRET4", "hunter2SECRET5", //gitleaks:allow
 		"access-SECRET6", "acct-SECRET7"}
 	tokenURL := "https://user:hunter2SECRET5@idp.example.internal/oauth/token?sig=qsecretSECRET4"
 	static := SlotSpec{Name: "static", Type: TypeStaticHeader,

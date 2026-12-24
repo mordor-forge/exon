@@ -12,7 +12,7 @@ import (
 // Internal credential holders redact under fmt and slog, as values and as
 // pointers.
 func TestInternalRedaction(t *testing.T) {
-	secrets := []string{"client-secret-SECRET2", "refresh-SECRET3", "qsecretSECRET4", "access-SECRET6", "acct-SECRET7", "rotated-SECRET8"}
+	secrets := []string{"client-secret-SECRET2", "refresh-SECRET3", "qsecretSECRET4", "access-SECRET6", "acct-SECRET7", "rotated-SECRET8"} //gitleaks:allow
 	cfg := mustBuild(t, PoolSpec{Slots: []SlotSpec{
 		{Name: "refresh", Type: TypeOAuth2Refresh, OAuth2Refresh: &OAuth2RefreshSpec{
 			TokenURL: "https://idp.example.internal/oauth/token?sig=qsecretSECRET4", ClientID: "cid",
