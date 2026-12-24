@@ -1303,11 +1303,15 @@ func (tr *translation) routeRules(rt *gatewayv1.HTTPRoute, hostSets []protoHosts
 	policies []*policyState, owners map[router.TargetRef]int, gws []types.NamespacedName, order *int) ([]router.RouteRule, *routeIssue) {
 	var issue *routeIssue
 	var out []router.RouteRule
+	sections := make([]string, len(rt.Spec.Rules))
 	for ri, r := range rt.Spec.Rules {
-		ruleName, section := strconv.Itoa(ri), ""
-		if r.Name != nil && *r.Name != "" {
-			ruleName, section = string(*r.Name), string(*r.Name)
+		if r.Name != nil {
+			sections[ri] = string(*r.Name)
 		}
+	}
+	ruleNames := router.RuleNames(sections)
+	for ri, r := range rt.Spec.Rules {
+		ruleName, section := ruleNames[ri], sections[ri]
 		*order++
 		rr := router.RouteRule{
 			Key:       rt.Namespace + "/" + rt.Name + "/" + ruleName,

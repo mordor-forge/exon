@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -432,11 +431,12 @@ func (c *StandaloneConfig) ToIR(baseDir string) (*router.SnapshotIR, error) {
 		if ns == "" {
 			ns = "standalone"
 		}
+		names := make([]string, len(rt.Rules))
 		for i, rl := range rt.Rules {
-			ruleName := rl.Name
-			if ruleName == "" {
-				ruleName = strconv.Itoa(i)
-			}
+			names[i] = rl.Name
+		}
+		for i, ruleName := range router.RuleNames(names) {
+			rl := rt.Rules[i]
 			rr := router.RouteRule{
 				Key: ns + "/" + rt.Name + "/" + ruleName, Namespace: ns, Route: rt.Name, Rule: ruleName,
 				Hostnames: rt.Hostnames, Order: order + 1,
