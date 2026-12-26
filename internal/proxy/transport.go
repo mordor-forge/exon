@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -32,17 +33,17 @@ type HTTPTransportFactory struct {
 	byPool sync.Map // *router.BackendPool -> *pooledTransport
 
 	mu    sync.Mutex
-	byKey map[string]*http.Transport
+	byKey map[string]*upstreamTransport
 }
 
 type pooledTransport struct {
 	key string
-	t   *http.Transport
+	t   *upstreamTransport
 }
 
 // NewHTTPTransportFactory creates an empty factory.
 func NewHTTPTransportFactory() *HTTPTransportFactory {
-	return &HTTPTransportFactory{byKey: map[string]*http.Transport{}}
+	return &HTTPTransportFactory{byKey: map[string]*upstreamTransport{}}
 }
 
 func transportKey(tc router.TransportConfig) string {
@@ -67,7 +68,7 @@ func (f *HTTPTransportFactory) Transport(pool *router.BackendPool) (http.RoundTr
 	t, ok := f.byKey[key]
 	if !ok {
 		var err error
-		if t, err = NewUpstreamTransport(pool.Transport); err != nil {
+		if t, err = newUpstreamTransport(pool.Transport); err != nil {
 			return nil, err
 		}
 		f.byKey[key] = t
@@ -128,10 +129,10 @@ func (f *HTTPTransportFactory) CloseIdle() {
 	}
 }
 
-// NewUpstreamTransport builds an *http.Transport. Cancelling a request
+// newUpstreamTransport builds the transport of a backend. Cancelling a request
 // context mid-flight makes net/http send RST_STREAM(CANCEL) on HTTP/2 or
 // close the HTTP/1.1 connection, so aborted attempts release upstream work.
-func NewUpstreamTransport(tc router.TransportConfig) (*http.Transport, error) {
+func newUpstreamTransport(tc router.TransportConfig) (*upstreamTransport, error) {
 	dialTimeout := tc.DialTimeout
 	if dialTimeout <= 0 {
 		dialTimeout = 2 * time.Second
@@ -141,6 +142,13 @@ func NewUpstreamTransport(tc router.TransportConfig) (*http.Transport, error) {
 		maxIdle = 64
 	}
 	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dialer.DialContext(ctx, network, addr)
+		if err != nil || tc.EnableH2C {
+			return c, err
+		}
+		return newUpstreamConn(c), nil
+	}
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: tc.InsecureSkipVerify, ServerName: tc.ServerName} //nolint:gosec // opt-in per ExternalBackend
 	if len(tc.CAPEM) > 0 {
 		pool := x509.NewCertPool()
@@ -151,7 +159,7 @@ func NewUpstreamTransport(tc router.TransportConfig) (*http.Transport, error) {
 	}
 	t := &http.Transport{
 		Proxy:                 nil,
-		DialContext:           dialer.DialContext,
+		DialContext:           dial,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          maxIdle * 16,
 		MaxIdleConnsPerHost:   maxIdle,
@@ -174,7 +182,7 @@ func NewUpstreamTransport(tc router.TransportConfig) (*http.Transport, error) {
 		protos.SetUnencryptedHTTP2(true)
 	}
 	t.Protocols = &protos
-	return t, nil
+	return &upstreamTransport{t}, nil
 }
 
 // MockRoundTripper adapts a function into a RoundTripper (tests).
