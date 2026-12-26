@@ -6,8 +6,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -215,6 +217,73 @@ func TestUnfitConnectionLeavesTheBodyAlone(t *testing.T) {
 	}
 	if err := s.Close(); err != nil || body.closes != 1 || s.unsent() {
 		t.Fatalf("%v, %d closes, unsent %v", err, body.closes, s.unsent())
+	}
+}
+
+// closedBody is the body of a request as our server leaves it once the response
+// has started: what comes after its last byte is an error.
+type closedBody struct {
+	io.Reader
+	past atomic.Int64
+}
+
+func (b *closedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF {
+		b.past.Add(1)
+		return n, http.ErrBodyReadAfterClose
+	}
+	return n, err
+}
+
+func (b *closedBody) Close() error { return nil }
+
+// An answer comes whole though the body can't be read past its end any more.
+func TestBodyOfKnownLengthIsNotReadPastItsEnd(t *testing.T) {
+	answer := strings.Repeat("a", 64<<10)
+	echo := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got, err := io.ReadAll(r.Body); err != nil || len(got) != 10_000 {
+			t.Errorf("the upstream got %d bytes, %v", len(got), err)
+		}
+		_, _ = io.WriteString(w, answer)
+	})
+	plain := httptest.NewServer(echo)
+	defer plain.Close()
+	_, overTLS, ca := h2Upstream(t, echo)
+	for name, tc := range map[string]struct {
+		url string
+		cfg router.TransportConfig
+	}{
+		"http/1.1": {plain.URL, router.TransportConfig{}},
+		"http/2":   {overTLS.Scheme + "://" + overTLS.Host, router.TransportConfig{CAPEM: ca}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr, err := newUpstreamTransport(tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tr.CloseIdleConnections()
+			for range 20 {
+				body := &closedBody{Reader: strings.NewReader(strings.Repeat("x", 10_000))}
+				req, err := http.NewRequest(http.MethodPost, tc.url, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.ContentLength = 10_000
+				resp, err := tr.RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil || string(got) != answer {
+					t.Fatalf("got %d bytes of the answer, %v", len(got), err)
+				}
+				if n := body.past.Load(); n > 0 {
+					t.Fatalf("%d reads past the end", n)
+				}
+			}
+		})
 	}
 }
 
