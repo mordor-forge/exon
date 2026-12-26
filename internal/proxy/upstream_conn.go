@@ -44,7 +44,7 @@ func (t *upstreamTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		out.Body = body
 		if hasBody && req.GetBody == nil {
 			// Only a body that can't be had again needs to be watched.
-			s.body = body
+			s.body, s.left = body, req.ContentLength
 			out.Body = s
 		}
 		resp, err := t.Transport.RoundTrip(out)
@@ -70,10 +70,18 @@ func (t *upstreamTransport) RoundTrip(req *http.Request) (*http.Response, error)
 
 // sending is one request on its way to a connection. It stands in for the
 // body, which stays untouched as long as the connection may turn out unfit.
+//
+// It also ends a body of known length by itself. net/http reads once more
+// after the last byte to see that nothing follows. By then the upstream may
+// have answered and our server closed the body, as it does when the response
+// starts. That read then fails, and net/http drops the connection with the
+// rest of a good answer (https://go.dev/issue/83619).
 type sending struct {
 	conn atomic.Pointer[upstreamConn]
 	body io.ReadCloser
+	left int64 // of a body of known length; otherwise 0 or -1 from the start
 	read atomic.Bool
+	done bool // all of a body of known length was read
 }
 
 // getConn hears that net/http looks for a connection, maybe for another try.
@@ -100,7 +108,15 @@ func (s *sending) Read(p []byte) (int, error) {
 		return 0, errConnUnfit
 	}
 	s.read.Store(true)
-	return s.body.Read(p)
+	if s.done {
+		return 0, io.EOF
+	}
+	n, err := s.body.Read(p)
+	if s.left > 0 {
+		s.left -= int64(n)
+		s.done = s.left <= 0
+	}
+	return n, err
 }
 
 func (s *sending) Close() error {
