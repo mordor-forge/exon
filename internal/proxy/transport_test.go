@@ -26,7 +26,7 @@ func TestHTTPTransportFactoryCacheAndPrune(t *testing.T) {
 	if ta == tc {
 		t.Fatal("different transport configs must not share a transport")
 	}
-	if !ta.(*http.Transport).DisableCompression {
+	if !ta.(*upstreamTransport).DisableCompression {
 		t.Fatal("upstream transport must not negotiate gzip on its own")
 	}
 
